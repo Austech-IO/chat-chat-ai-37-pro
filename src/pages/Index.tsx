@@ -459,30 +459,30 @@ export default function Index() {
   return (
     <div className="relative flex h-full flex-col overflow-hidden bg-[var(--bg)]">
       {/* Scrollable Chat Area with Smooth Vertical Scroll */}
-      <div ref={scrollRef} className="flex-1 overflow-y-auto scroll-smooth px-4 sm:px-6 overscroll-contain">
+      <div ref={scrollRef} className="flex-1 overflow-y-auto scroll-smooth px-4 sm:px-8 lg:px-12 overscroll-contain">
         {messages.length === 0 ? (
           /* Empty State */
-          <div className="mx-auto max-w-2xl pt-[8vh] sm:pt-[12vh] pb-32 text-center">
+          <div className="mx-auto max-w-3xl pt-[10vh] sm:pt-[14vh] pb-48 text-center px-2">
             <div className="inline-block text-2xl sm:text-3xl text-[var(--accent)] mb-3 animate-rise">
               ✦
             </div>
-            <h1 className="font-heading text-2xl sm:text-3xl font-bold tracking-tight text-[var(--text)] mb-2 animate-rise">
+            <h1 className="font-heading text-2xl sm:text-3xl font-bold tracking-tight text-[var(--text)] mb-3 animate-rise">
               What will you create?
             </h1>
-            <p className="text-sm sm:text-base text-[var(--muted)] mb-8 animate-rise">
+            <p className="text-sm sm:text-base text-[var(--muted)] mb-10 animate-rise">
               Build something with Austech AI.
             </p>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-left">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 sm:gap-4 text-left">
               {QUICK_STARTERS.map((card, i) => (
                 <button
                   key={card.title}
                   type="button"
                   onClick={() => send(card.prompt)}
-                  className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3.5 shadow-sm transition-all duration-150 hover:-translate-y-0.5 hover:border-[var(--muted)] hover:shadow-[var(--shadow)] active:scale-[0.98] animate-rise"
+                  className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-4.5 shadow-sm transition-all duration-150 hover:-translate-y-0.5 hover:border-[var(--muted)] hover:shadow-[var(--shadow)] active:scale-[0.98] animate-rise"
                   style={{ animationDelay: `${0.1 + i * 0.06}s` }}
                 >
-                  <div className="font-heading text-[13.5px] font-semibold text-[var(--text)] mb-0.5">
+                  <div className="font-heading text-[13.5px] font-semibold text-[var(--text)] mb-1">
                     {card.title}
                   </div>
                   <div className="text-xs text-[var(--muted)] leading-relaxed">
@@ -495,7 +495,7 @@ export default function Index() {
             <button
               type="button"
               onClick={triggerAdaptiveDemo}
-              className="mt-7 inline-flex items-center gap-1.5 text-xs font-medium text-[var(--muted)] hover:text-[var(--text)] transition-colors animate-rise"
+              className="mt-9 inline-flex items-center gap-1.5 text-xs font-medium text-[var(--muted)] hover:text-[var(--text)] transition-colors animate-rise"
               style={{ animationDelay: "0.38s" }}
             >
               <span className="text-[var(--accent)]">✦</span>
@@ -504,28 +504,28 @@ export default function Index() {
           </div>
         ) : (
           /* Conversation Thread */
-          <div className="mx-auto max-w-[820px] py-6 sm:py-8 pb-36 space-y-6">
+          <div className="mx-auto max-w-[840px] py-8 sm:py-12 pb-64 sm:pb-72 space-y-8 sm:space-y-10">
             {messages.map((m, idx) => (
               <div
                 key={idx}
-                className={`flex gap-3 animate-msgin ${
+                className={`flex gap-3.5 sm:gap-4 animate-msgin ${
                   m.role === "user" ? "justify-end" : "justify-start"
                 }`}
               >
                 {m.role === "assistant" && (
-                  <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)] text-white text-xs font-bold shadow-sm select-none">
+                  <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)] text-white text-xs font-bold shadow-sm select-none">
                     ✦
                   </div>
                 )}
 
-                <div className="max-w-[85%] sm:max-w-[78%] min-w-0">
+                <div className="max-w-[86%] sm:max-w-[80%] min-w-0">
                   {m.role === "user" ? (
-                    <div className="rounded-[16px_16px_4px_16px] bg-[var(--surface2)] border border-[var(--border)] px-4 py-2.5 text-[15px] leading-relaxed text-[var(--text)] shadow-sm">
+                    <div className="rounded-[18px_18px_4px_18px] bg-[var(--surface2)] border border-[var(--border)] px-4.5 py-3 text-[15px] sm:text-[15.5px] leading-relaxed text-[var(--text)] shadow-sm">
                       {m.content}
                     </div>
                   ) : (
-                    <div className="space-y-3">
-                      <div className="text-[15px] leading-relaxed text-[var(--text)] space-y-3">
+                    <div className="space-y-4">
+                      <div className="text-[15px] sm:text-[15.5px] leading-relaxed text-[var(--text)] space-y-3.5">
                         <ReactMarkdown
                           components={{
                             p: ({ children }) => <p className="mb-2 leading-relaxed">{children}</p>,
@@ -652,17 +652,23 @@ export default function Index() {
         )}
       </div>
 
+      {/* Ambient gradient blur overlay at lower bottom of chat viewport */}
+      <div
+        className="pointer-events-none absolute inset-x-0 bottom-0 h-44 bg-gradient-to-t from-[var(--bg)] via-[var(--bg)]/85 to-transparent backdrop-blur-[6px] [mask-image:linear-gradient(to_bottom,transparent_0%,black_45%)] z-10"
+        aria-hidden="true"
+      />
+
       {/* Floating Bottom Composer Bar (`max-width: 760px`) */}
-      <div className="absolute inset-x-0 bottom-0 pointer-events-none flex justify-center px-4 pb-4 sm:pb-6">
+      <div className="absolute inset-x-0 bottom-0 pointer-events-none flex justify-center px-4 pb-5 sm:pb-8 z-20">
         <div className="w-full max-w-[760px] pointer-events-auto flex flex-col items-center">
           {/* Smooth Scroll Navigation (Top / Bottom) */}
           {messages.length > 0 && (showScrollTop || showScrollBottom) && (
-            <div className="mb-2 flex items-center gap-1.5 animate-in fade-in duration-200">
+            <div className="mb-2.5 flex items-center gap-2 animate-in fade-in duration-200">
               {showScrollTop && (
                 <button
                   type="button"
                   onClick={scrollToTop}
-                  className="flex items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--muted)] shadow-[var(--shadow)] hover:text-[var(--text)] hover:bg-[var(--surface2)] active:scale-95 transition-all cursor-pointer"
+                  className="flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--muted)] shadow-[var(--shadow)] hover:text-[var(--text)] hover:bg-[var(--surface2)] active:scale-95 transition-all cursor-pointer backdrop-blur-md"
                   title="Smooth scroll to top of conversation"
                 >
                   <ArrowUp className="h-3 w-3" />
@@ -673,7 +679,7 @@ export default function Index() {
                 <button
                   type="button"
                   onClick={scrollToBottom}
-                  className="flex items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--muted)] shadow-[var(--shadow)] hover:text-[var(--text)] hover:bg-[var(--surface2)] active:scale-95 transition-all cursor-pointer"
+                  className="flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--muted)] shadow-[var(--shadow)] hover:text-[var(--text)] hover:bg-[var(--surface2)] active:scale-95 transition-all cursor-pointer backdrop-blur-md"
                   title="Smooth scroll to bottom of conversation"
                 >
                   <ArrowDown className="h-3 w-3" />
@@ -685,7 +691,7 @@ export default function Index() {
 
           {/* Stop generating button bar */}
           {isStreaming && (
-            <div className="mb-2 flex items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1 text-xs text-[var(--muted)] shadow-[var(--shadow)] animate-in fade-in">
+            <div className="mb-2.5 flex items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3.5 py-1.5 text-xs text-[var(--muted)] shadow-[var(--shadow)] animate-in fade-in">
               <span>Generating…</span>
               <button
                 type="button"
@@ -697,24 +703,32 @@ export default function Index() {
             </div>
           )}
 
-          {/* Rounded Floating Composer Box */}
-          <div className="w-full rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-2.5 shadow-[var(--shadow)] transition-all duration-200 focus-within:border-[var(--muted)] focus-within:shadow-xl">
-            <textarea
-              ref={textareaRef}
-              rows={1}
-              value={input}
-              onChange={handleTextareaInput}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault();
-                  send();
-                }
-              }}
-              placeholder="Ask anything…"
-              className="w-full resize-none bg-transparent px-2.5 py-1 text-[15px] text-[var(--text)] placeholder-[var(--muted)] outline-none leading-relaxed max-h-40"
-            />
+          {/* Rounded Floating Composer Box (max-w: 760px) */}
+          <div className="w-full rounded-2xl sm:rounded-3xl border border-[var(--border)] bg-[var(--surface)]/95 backdrop-blur-xl p-3 sm:p-4 shadow-[var(--shadow)] ring-1 ring-black/[0.04] dark:ring-white/[0.06] transition-all duration-200 focus-within:border-[var(--accent)]/50 focus-within:ring-2 focus-within:ring-[var(--accent)]/20 focus-within:shadow-xl">
+            {/* Textarea container with lower bottom text fade & blur */}
+            <div className="relative w-full">
+              <textarea
+                ref={textareaRef}
+                rows={1}
+                value={input}
+                onChange={handleTextareaInput}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    send();
+                  }
+                }}
+                placeholder="Ask anything…"
+                className="w-full resize-none bg-transparent px-3 py-1.5 sm:py-2 text-[15px] sm:text-base text-[var(--text)] placeholder-[var(--muted)] outline-none leading-relaxed max-h-44 overflow-y-auto lower-fade-mask"
+              />
+              {/* Subtle ambient blur edge at lower bottom of input field */}
+              <div 
+                className="pointer-events-none absolute bottom-0 inset-x-0 h-2.5 bg-gradient-to-b from-transparent to-[var(--surface)]/60 backdrop-blur-[1px]"
+                aria-hidden="true"
+              />
+            </div>
 
-            <div className="flex items-center justify-between pt-1">
+            <div className="flex items-center justify-between pt-2 sm:pt-2.5">
               {/* Left tools: Model selector (Auto, GPT, Claude, Gemini, DeepSeek) & Attachment */}
               <div className="flex items-center gap-1.5">
                 {/* Model Selector Dropdown Button */}
@@ -818,23 +832,27 @@ export default function Index() {
                 </Popover>
               </div>
 
-              {/* Visible Send / Submit Button (Bottom-Right of Composer) */}
+              {/* Visually Distinct Pulse-Animated Send Button */}
               <button
                 type="button"
                 onClick={() => send()}
                 disabled={!input.trim() || isStreaming}
                 aria-label="Send message"
                 title={input.trim() ? "Send message (Enter)" : "Type a message to send"}
-                className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition-all duration-150 ${
+                className={`relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition-all duration-200 ${
                   input.trim() && !isStreaming
-                    ? "bg-[var(--accent)] text-white shadow-md hover:scale-105 active:scale-95 cursor-pointer hover:opacity-95"
+                    ? "bg-gradient-to-br from-[#5464A8] to-[#424F88] text-white shadow-md shadow-[#4F5D9B]/35 hover:scale-105 active:scale-95 cursor-pointer animate-send-pulse"
                     : "bg-[var(--surface2)] text-[var(--muted)] border border-[var(--border)] opacity-60 cursor-not-allowed"
                 } ${sendPulsing ? "animate-pulse-glow" : ""}`}
               >
                 {isStreaming ? (
                   <Loader2 className="h-4 w-4 animate-spin text-[var(--muted)]" />
                 ) : (
-                  <ArrowUp className={`h-4 w-4 stroke-[2.5] ${input.trim() ? "text-white" : "text-[var(--muted)]"}`} />
+                  <ArrowUp
+                    className={`h-4 w-4 stroke-[2.5] transition-transform duration-150 ${
+                      input.trim() ? "text-white" : "text-[var(--muted)]"
+                    }`}
+                  />
                 )}
               </button>
             </div>

@@ -25,22 +25,22 @@ export default function AgentsPage() {
   const [activeAgent, setActiveAgent] = useState<AgentType>("career");
 
   return (
-    <div className="max-w-6xl mx-auto p-4 sm:p-6 space-y-6">
+    <div className="max-w-6xl mx-auto p-6 sm:p-8 lg:p-10 space-y-8 pb-12">
       {/* Header */}
-      <header className="border-b border-[var(--border)] pb-4">
+      <header className="border-b border-[var(--border)] pb-6 space-y-1.5">
         <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--accent)] mb-1">
           <span>✦</span> Autonomous Systems
         </div>
         <h1 className="font-heading text-2xl sm:text-3xl font-bold tracking-tight text-[var(--text)]">
           Specialized Agents Suite
         </h1>
-        <p className="text-sm text-[var(--muted)] mt-1">
+        <p className="text-sm text-[var(--muted)] mt-1.5 leading-relaxed max-w-3xl">
           Targeted AI execution platforms engineered for domain-specific automation, research, career acceleration, and campaign generation.
         </p>
       </header>
 
       {/* Agent Selector Grid */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5 sm:gap-4">
         <AgentTabButton
           title="Career Agent"
           desc="Resume audit, interview simulator & career pathing"

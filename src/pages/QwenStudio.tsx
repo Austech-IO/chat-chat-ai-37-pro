@@ -29,15 +29,15 @@ const IMAGE_MODELS = [
 
 export default function QwenStudioPage() {
   return (
-    <div className="max-w-4xl mx-auto p-4 sm:p-6 space-y-6">
-      <header className="border-b border-[var(--border)] pb-4">
+    <div className="max-w-4xl mx-auto p-6 sm:p-8 lg:p-10 space-y-8 pb-12">
+      <header className="border-b border-[var(--border)] pb-6 space-y-1.5">
         <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--accent)] mb-1">
           <span>✦</span> Alibaba Cloud Qwen
         </div>
-        <h1 className="font-heading text-2xl font-bold tracking-tight text-[var(--text)]">
+        <h1 className="font-heading text-2xl sm:text-3xl font-bold tracking-tight text-[var(--text)]">
           Qwen Studio
         </h1>
-        <p className="text-sm text-[var(--muted)] mt-1">
+        <p className="text-sm text-[var(--muted)] mt-1.5 leading-relaxed">
           Explore specialized Qwen reasoning and Wanx creative models for targeted text synthesis and image generation.
         </p>
       </header>

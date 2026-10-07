@@ -184,10 +184,10 @@ export default function AdminPage() {
   );
 
   return (
-    <div className="max-w-6xl mx-auto p-4 sm:p-6 space-y-6">
+    <div className="max-w-6xl mx-auto p-6 sm:p-8 lg:p-10 space-y-8 pb-12">
       {/* Header */}
-      <header className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-3 border-b border-[var(--border)] pb-4">
-        <div>
+      <header className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4 border-b border-[var(--border)] pb-6">
+        <div className="space-y-1.5">
           <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-500 mb-1">
             <ShieldCheck className="h-3.5 w-3.5" />
             <span>Admin Control Plane (RBAC Verified)</span>
@@ -195,7 +195,7 @@ export default function AdminPage() {
           <h1 className="font-heading text-2xl sm:text-3xl font-bold tracking-tight text-[var(--text)]">
             Workspace Administration
           </h1>
-          <p className="text-sm text-[var(--muted)] mt-1">
+          <p className="text-sm text-[var(--muted)] mt-1.5 leading-relaxed max-w-3xl">
             Global role management, security policies, token consumption metrics, and infrastructure health.
           </p>
         </div>

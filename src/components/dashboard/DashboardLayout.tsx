@@ -357,9 +357,9 @@ export default function DashboardLayout() {
 
       {/* Main Content Area */}
       <div className="flex flex-1 min-w-0 flex-col overflow-hidden">
-        {/* 56px Topbar */}
+        {/* 60px Topbar */}
         <header
-          className={`flex h-[56px] shrink-0 items-center justify-between border-b px-4 sm:px-6 bg-[var(--bg)]/90 backdrop-blur-md z-10 transition-all duration-200 ${
+          className={`flex h-[60px] shrink-0 items-center justify-between border-b px-5 sm:px-8 bg-[var(--bg)]/90 backdrop-blur-md z-10 transition-all duration-200 ${
             isScrolled ? "border-[var(--border)] shadow-sm" : "border-transparent"
           }`}
         >
@@ -453,7 +453,7 @@ export default function DashboardLayout() {
         <main
           ref={mainContentRef}
           className={`flex-1 min-w-0 relative scroll-smooth overscroll-contain ${
-            isChatRoute ? "overflow-hidden" : "overflow-y-auto pb-12"
+            isChatRoute ? "overflow-hidden" : "overflow-y-auto pb-24 sm:pb-32"
           }`}
         >
           <Outlet />

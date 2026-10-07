@@ -208,6 +208,17 @@
   100% { transform: scale(1); }
 }
 
+@keyframes sendPulse {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(79, 93, 155, 0.5), 0 4px 14px rgba(79, 93, 155, 0.3);
+    transform: scale(1);
+  }
+  50% {
+    box-shadow: 0 0 0 6px rgba(79, 93, 155, 0), 0 6px 18px rgba(79, 93, 155, 0.45);
+    transform: scale(1.03);
+  }
+}
+
 .animate-rise {
   animation: rise 0.45s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
@@ -218,6 +229,16 @@
 
 .animate-pulse-glow {
   animation: pulseGlow 0.4s ease;
+}
+
+.animate-send-pulse {
+  animation: sendPulse 2.2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+/* Subtle gradient blur mask for lower bottom of input field / textarea */
+.lower-fade-mask {
+  mask-image: linear-gradient(to bottom, black calc(100% - 18px), transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, black calc(100% - 18px), transparent 100%);
 }
 
 .animate-bounce-dot-1 {
