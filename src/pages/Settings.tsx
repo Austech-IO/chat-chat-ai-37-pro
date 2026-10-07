@@ -1,6 +1,7 @@
 import { useState, useEffect, FormEvent } from "react";
 import { Key, Save, Loader2, Eye, EyeOff, Trash2, CheckCircle2, Sliders, Cpu, Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";

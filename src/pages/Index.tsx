@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import {
-  Send, Sparkles, Code2, Settings2, Loader2, ArrowUp,
+  Send, Sparkles, Code2, Settings2, Loader2, ArrowUp, ArrowDown,
   Trash2, MessageSquare, BookOpen, ThumbsUp, Copy, RefreshCw, ChevronDown, Paperclip, Check,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -90,6 +90,36 @@ export default function Index() {
   const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+
+  const [showScrollTop, setShowScrollTop] = useState(false);
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
+
+  // Monitor chat area vertical scrolling for smooth top/bottom navigation
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+
+    const handleScroll = () => {
+      const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+      setShowScrollTop(el.scrollTop > 180);
+      setShowScrollBottom(distanceFromBottom > 160 && el.scrollTop > 40);
+    };
+
+    handleScroll();
+    el.addEventListener("scroll", handleScroll, { passive: true });
+    return () => el.removeEventListener("scroll", handleScroll);
+  }, []);
+
+  const scrollToTop = () => {
+    scrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
+  const scrollToBottom = () => {
+    const el = scrollRef.current;
+    if (el) {
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    }
+  };
 
   // Sync with active topbar model if stored in localStorage
   useEffect(() => {
@@ -428,8 +458,8 @@ export default function Index() {
 
   return (
     <div className="relative flex h-full flex-col overflow-hidden bg-[var(--bg)]">
-      {/* Scrollable Chat Area */}
-      <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 sm:px-6">
+      {/* Scrollable Chat Area with Smooth Vertical Scroll */}
+      <div ref={scrollRef} className="flex-1 overflow-y-auto scroll-smooth px-4 sm:px-6 overscroll-contain">
         {messages.length === 0 ? (
           /* Empty State */
           <div className="mx-auto max-w-2xl pt-[8vh] sm:pt-[12vh] pb-32 text-center">
@@ -625,6 +655,34 @@ export default function Index() {
       {/* Floating Bottom Composer Bar (`max-width: 760px`) */}
       <div className="absolute inset-x-0 bottom-0 pointer-events-none flex justify-center px-4 pb-4 sm:pb-6">
         <div className="w-full max-w-[760px] pointer-events-auto flex flex-col items-center">
+          {/* Smooth Scroll Navigation (Top / Bottom) */}
+          {messages.length > 0 && (showScrollTop || showScrollBottom) && (
+            <div className="mb-2 flex items-center gap-1.5 animate-in fade-in duration-200">
+              {showScrollTop && (
+                <button
+                  type="button"
+                  onClick={scrollToTop}
+                  className="flex items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--muted)] shadow-[var(--shadow)] hover:text-[var(--text)] hover:bg-[var(--surface2)] active:scale-95 transition-all cursor-pointer"
+                  title="Smooth scroll to top of conversation"
+                >
+                  <ArrowUp className="h-3 w-3" />
+                  <span>Top</span>
+                </button>
+              )}
+              {showScrollBottom && (
+                <button
+                  type="button"
+                  onClick={scrollToBottom}
+                  className="flex items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--muted)] shadow-[var(--shadow)] hover:text-[var(--text)] hover:bg-[var(--surface2)] active:scale-95 transition-all cursor-pointer"
+                  title="Smooth scroll to bottom of conversation"
+                >
+                  <ArrowDown className="h-3 w-3" />
+                  <span>Bottom</span>
+                </button>
+              )}
+            </div>
+          )}
+
           {/* Stop generating button bar */}
           {isStreaming && (
             <div className="mb-2 flex items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1 text-xs text-[var(--muted)] shadow-[var(--shadow)] animate-in fade-in">

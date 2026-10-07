@@ -1,9 +1,9 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import {
   MessageSquare, Brain, BookOpen, Wand2, Zap, Settings as SettingsIcon,
   Plus, LogOut, Sun, Moon, Trash2, Search, Share2, Menu, X, Sparkles,
-  Bot, ShieldCheck, ChevronDown,
+  Bot, ShieldCheck, ChevronDown, ArrowUp, ArrowDown,
 } from "lucide-react";
 import { useAuth } from "@/hooks/useAuth";
 import { useConversations } from "@/hooks/useConversations";
@@ -51,8 +51,11 @@ export default function DashboardLayout() {
   const [modelDropdownOpen, setModelDropdownOpen] = useState(false);
 
   const isChatRoute = pathname === "/dashboard/chat";
+  const mainContentRef = useRef<HTMLElement>(null);
+  const [showScrollTop, setShowScrollTop] = useState(false);
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
 
-  // Listen to window scroll to toggle topbar border
+  // Listen to main container scroll to toggle topbar border and scroll indicators
   useEffect(() => {
     const handleScroll = (e: Event) => {
       const target = e.target as HTMLElement;
@@ -63,6 +66,40 @@ export default function DashboardLayout() {
     window.addEventListener("scroll", handleScroll, true);
     return () => window.removeEventListener("scroll", handleScroll, true);
   }, []);
+
+  // Track main content vertical scroll position for smooth navigation
+  useEffect(() => {
+    const el = mainContentRef.current;
+    if (!el) return;
+
+    const checkScroll = () => {
+      const hasOverflow = el.scrollHeight > el.clientHeight + 40;
+      const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+      setShowScrollTop(el.scrollTop > 200);
+      setShowScrollBottom(hasOverflow && distanceFromBottom > 150);
+      setIsScrolled(el.scrollTop > 6);
+    };
+
+    checkScroll();
+    el.addEventListener("scroll", checkScroll, { passive: true });
+    return () => el.removeEventListener("scroll", checkScroll);
+  }, [pathname]);
+
+  // Reset scroll on navigation
+  useEffect(() => {
+    mainContentRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+  }, [pathname]);
+
+  const scrollToTop = () => {
+    mainContentRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
+  const scrollToBottom = () => {
+    const el = mainContentRef.current;
+    if (el) {
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    }
+  };
 
   const handleSelectModel = (modelId: string) => {
     setTopbarModel(modelId);
@@ -412,9 +449,42 @@ export default function DashboardLayout() {
           </div>
         </header>
 
-        {/* Content View */}
-        <main className="flex-1 min-w-0 overflow-hidden relative">
+        {/* Content View with Smooth Vertical Scroll */}
+        <main
+          ref={mainContentRef}
+          className={`flex-1 min-w-0 relative scroll-smooth overscroll-contain ${
+            isChatRoute ? "overflow-hidden" : "overflow-y-auto pb-12"
+          }`}
+        >
           <Outlet />
+
+          {/* Floating Smooth Scroll Navigation Buttons */}
+          {!isChatRoute && (
+            <div className="fixed bottom-6 right-6 z-30 flex flex-col gap-2 animate-in fade-in">
+              {showScrollTop && (
+                <button
+                  type="button"
+                  onClick={scrollToTop}
+                  className="flex h-9 w-9 items-center justify-center rounded-full bg-[var(--surface)] text-[var(--text)] border border-[var(--border)] shadow-[var(--shadow)] hover:bg-[var(--surface2)] hover:scale-105 active:scale-95 transition-all"
+                  title="Smooth scroll to top"
+                  aria-label="Scroll to top"
+                >
+                  <ArrowUp className="h-4 w-4" />
+                </button>
+              )}
+              {showScrollBottom && (
+                <button
+                  type="button"
+                  onClick={scrollToBottom}
+                  className="flex h-9 w-9 items-center justify-center rounded-full bg-[var(--surface)] text-[var(--text)] border border-[var(--border)] shadow-[var(--shadow)] hover:bg-[var(--surface2)] hover:scale-105 active:scale-95 transition-all"
+                  title="Smooth scroll to bottom"
+                  aria-label="Scroll to bottom"
+                >
+                  <ArrowDown className="h-4 w-4" />
+                </button>
+              )}
+            </div>
+          )}
         </main>
       </div>
     </div>
