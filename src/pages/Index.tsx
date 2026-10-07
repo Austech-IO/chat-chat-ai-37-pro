@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import {
-  Send, Sparkles, Code2, Settings2, Loader2,
+  Send, Sparkles, Code2, Settings2, Loader2, ArrowUp,
   Trash2, MessageSquare, BookOpen, ThumbsUp, Copy, RefreshCw, ChevronDown, Paperclip, Check,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -760,17 +760,24 @@ export default function Index() {
                 </Popover>
               </div>
 
-              {/* Pulse-Animated Send Button (`↑`) */}
+              {/* Visible Send / Submit Button (Bottom-Right of Composer) */}
               <button
                 type="button"
                 onClick={() => send()}
                 disabled={!input.trim() || isStreaming}
-                className={`flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--accent)] text-white shadow-md transition-all duration-150 disabled:opacity-35 disabled:shadow-none hover:not-disabled:scale-105 active:scale-95 ${
-                  sendPulsing ? "animate-pulse-glow" : ""
-                }`}
-                title="Send message"
+                aria-label="Send message"
+                title={input.trim() ? "Send message (Enter)" : "Type a message to send"}
+                className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition-all duration-150 ${
+                  input.trim() && !isStreaming
+                    ? "bg-[var(--accent)] text-white shadow-md hover:scale-105 active:scale-95 cursor-pointer hover:opacity-95"
+                    : "bg-[var(--surface2)] text-[var(--muted)] border border-[var(--border)] opacity-60 cursor-not-allowed"
+                } ${sendPulsing ? "animate-pulse-glow" : ""}`}
               >
-                <span className="text-base font-bold select-none">↑</span>
+                {isStreaming ? (
+                  <Loader2 className="h-4 w-4 animate-spin text-[var(--muted)]" />
+                ) : (
+                  <ArrowUp className={`h-4 w-4 stroke-[2.5] ${input.trim() ? "text-white" : "text-[var(--muted)]"}`} />
+                )}
               </button>
             </div>
           </div>
