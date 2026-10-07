@@ -265,8 +265,8 @@ Deno.serve(async (req: Request) => {
         "https://openrouter.ai/api/v1/chat/completions",
         {
           Authorization: `Bearer ${keyRow.api_key}`,
-          "HTTP-Referer": "https://lovable.app",
-          "X-Title": "Lovable AI Workspace",
+          "HTTP-Referer": "https://austech.ai",
+          "X-Title": "Austech AI Workspace",
         },
         model.startsWith("or:") ? model.slice(3) : model,
       );

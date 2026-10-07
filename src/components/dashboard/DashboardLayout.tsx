@@ -9,6 +9,7 @@ import { useAuth } from "@/hooks/useAuth";
 import { useConversations } from "@/hooks/useConversations";
 import { useAustechTheme } from "@/hooks/useAustechTheme";
 import { useToast } from "@/hooks/use-toast";
+import ErrorBoundary from "@/components/ErrorBoundary";
 
 const WORKSPACE_NAV = [
   { to: "/dashboard/chat", label: "Chat", icon: MessageSquare },
@@ -75,8 +76,8 @@ export default function DashboardLayout() {
     const checkScroll = () => {
       const hasOverflow = el.scrollHeight > el.clientHeight + 40;
       const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-      setShowScrollTop(el.scrollTop > 200);
-      setShowScrollBottom(hasOverflow && distanceFromBottom > 150);
+      setShowScrollTop(el.scrollTop > 80);
+      setShowScrollBottom(hasOverflow && distanceFromBottom > 80);
       setIsScrolled(el.scrollTop > 6);
     };
 
@@ -84,6 +85,34 @@ export default function DashboardLayout() {
     el.addEventListener("scroll", checkScroll, { passive: true });
     return () => el.removeEventListener("scroll", checkScroll);
   }, [pathname]);
+
+  // Enable desktop keyboard scrolling from top to bottom (Home, End, PageUp, PageDown) on dashboard views
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const activeEl = document.activeElement;
+      const isInputActive =
+        activeEl instanceof HTMLInputElement || activeEl instanceof HTMLTextAreaElement;
+      if (isInputActive) return;
+
+      if (!isChatRoute && mainContentRef.current) {
+        if (e.key === "Home") {
+          e.preventDefault();
+          scrollToTop();
+        } else if (e.key === "End") {
+          e.preventDefault();
+          scrollToBottom();
+        } else if (e.key === "PageDown") {
+          e.preventDefault();
+          mainContentRef.current.scrollBy({ top: window.innerHeight * 0.75, behavior: "smooth" });
+        } else if (e.key === "PageUp") {
+          e.preventDefault();
+          mainContentRef.current.scrollBy({ top: -window.innerHeight * 0.75, behavior: "smooth" });
+        }
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [isChatRoute]);
 
   // Reset scroll on navigation
   useEffect(() => {
@@ -452,11 +481,14 @@ export default function DashboardLayout() {
         {/* Content View with Smooth Vertical Scroll */}
         <main
           ref={mainContentRef}
-          className={`flex-1 min-w-0 relative scroll-smooth overscroll-contain ${
+          tabIndex={0}
+          className={`flex-1 min-w-0 relative scroll-smooth overscroll-contain focus:outline-none ${
             isChatRoute ? "overflow-hidden" : "overflow-y-auto pb-24 sm:pb-32"
           }`}
         >
-          <Outlet />
+          <ErrorBoundary fallbackTitle="Dashboard View Error">
+            <Outlet />
+          </ErrorBoundary>
 
           {/* Floating Smooth Scroll Navigation Buttons */}
           {!isChatRoute && (

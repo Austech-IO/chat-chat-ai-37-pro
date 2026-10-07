@@ -101,8 +101,9 @@ export default function Index() {
 
     const handleScroll = () => {
       const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-      setShowScrollTop(el.scrollTop > 180);
-      setShowScrollBottom(distanceFromBottom > 160 && el.scrollTop > 40);
+      const hasOverflow = el.scrollHeight > el.clientHeight + 40;
+      setShowScrollTop(el.scrollTop > 80);
+      setShowScrollBottom(hasOverflow && distanceFromBottom > 80);
     };
 
     handleScroll();
@@ -120,6 +121,32 @@ export default function Index() {
       el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
     }
   };
+
+  // Enable desktop keyboard scrolling from top to bottom (Home, End, PageUp, PageDown)
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const activeEl = document.activeElement;
+      const isInputActive =
+        activeEl instanceof HTMLInputElement || activeEl instanceof HTMLTextAreaElement;
+      if (isInputActive) return;
+
+      if (e.key === "Home") {
+        e.preventDefault();
+        scrollToTop();
+      } else if (e.key === "End") {
+        e.preventDefault();
+        scrollToBottom();
+      } else if (e.key === "PageDown") {
+        e.preventDefault();
+        scrollRef.current?.scrollBy({ top: window.innerHeight * 0.75, behavior: "smooth" });
+      } else if (e.key === "PageUp") {
+        e.preventDefault();
+        scrollRef.current?.scrollBy({ top: -window.innerHeight * 0.75, behavior: "smooth" });
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, []);
 
   // Sync with active topbar model if stored in localStorage
   useEffect(() => {
@@ -459,7 +486,12 @@ export default function Index() {
   return (
     <div className="relative flex h-full flex-col overflow-hidden bg-[var(--bg)]">
       {/* Scrollable Chat Area with Smooth Vertical Scroll */}
-      <div ref={scrollRef} className="flex-1 overflow-y-auto scroll-smooth px-4 sm:px-8 lg:px-12 overscroll-contain">
+      <div
+        ref={scrollRef}
+        tabIndex={0}
+        aria-label="Chat messages"
+        className="flex-1 overflow-y-auto scroll-smooth px-4 sm:px-8 lg:px-12 overscroll-contain focus:outline-none select-text"
+      >
         {messages.length === 0 ? (
           /* Empty State */
           <div className="mx-auto max-w-3xl pt-[10vh] sm:pt-[14vh] pb-48 text-center px-2">
@@ -704,7 +736,15 @@ export default function Index() {
           )}
 
           {/* Rounded Floating Composer Box (max-w: 760px) */}
-          <div className="w-full rounded-2xl sm:rounded-3xl border border-[var(--border)] bg-[var(--surface)]/95 backdrop-blur-xl p-3 sm:p-4 shadow-[var(--shadow)] ring-1 ring-black/[0.04] dark:ring-white/[0.06] transition-all duration-200 focus-within:border-[var(--accent)]/50 focus-within:ring-2 focus-within:ring-[var(--accent)]/20 focus-within:shadow-xl">
+          <div
+            onWheel={(e) => {
+              const target = e.target as HTMLElement;
+              if (target.tagName !== "TEXTAREA") {
+                scrollRef.current?.scrollBy({ top: e.deltaY, behavior: "auto" });
+              }
+            }}
+            className="w-full rounded-2xl sm:rounded-3xl border border-[var(--border)] bg-[var(--surface)]/95 backdrop-blur-xl p-3 sm:p-4 shadow-[var(--shadow)] ring-1 ring-black/[0.04] dark:ring-white/[0.06] transition-all duration-200 focus-within:border-[var(--accent)]/50 focus-within:ring-2 focus-within:ring-[var(--accent)]/20 focus-within:shadow-xl"
+          >
             {/* Textarea container with lower bottom text fade & blur */}
             <div className="relative w-full">
               <textarea

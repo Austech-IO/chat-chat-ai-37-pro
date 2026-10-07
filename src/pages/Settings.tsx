@@ -1,11 +1,9 @@
 import { useState, useEffect, FormEvent } from "react";
-import { Key, Save, Loader2, Eye, EyeOff, Trash2, CheckCircle2, Sliders, Cpu, Sparkles } from "lucide-react";
+import { Key, Save, Loader2, Eye, EyeOff, Trash2, CheckCircle2, Sliders, Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
@@ -187,9 +185,12 @@ function ProviderKeyCard({ provider }: { provider: Provider }) {
         <div className="flex flex-wrap gap-1.5 pt-1">
           <span className="text-[11px] text-[var(--muted)] font-medium mr-1">Unlocks:</span>
           {["anthropic/claude-sonnet", "deepseek/deepseek-chat", "x-ai/grok-2", "openai/gpt-5"].map((m) => (
-            <Badge key={m} variant="outline" className="text-[10px] bg-[var(--surface2)] text-[var(--text)] border-[var(--border)] font-mono">
+            <span
+              key={m}
+              className="inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] bg-[var(--surface2)] text-[var(--text)] border-[var(--border)] font-mono font-medium"
+            >
               {m}
-            </Badge>
+            </span>
           ))}
         </div>
       )}

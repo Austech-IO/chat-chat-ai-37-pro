@@ -11,6 +11,7 @@ import { useAuth } from "@/hooks/useAuth";
 import { supabase } from "@/integrations/supabase/client";
 import { toast } from "sonner";
 import chatShowcase from "@/assets/chat-showcase.png";
+import { APP_URL, appLink } from "@/lib/appUrl";
 
 const SAMPLE_RESPONSE =
   "Analyzing your stack… I'd recommend a hybrid approach: edge-cached reads with a vector index for semantic queries, plus async background jobs for ingestion. This typically cuts p95 latency by 60–80%.";
@@ -36,17 +37,17 @@ export default function Landing() {
   return (
     <div className="min-h-[100dvh] bg-background text-foreground">
       <Helmet>
-        <title>AI Assist Pro — Next-Gen AI Chat for Builders</title>
-        <meta name="description" content="Stream AI answers grounded in your own documents. Multi-model chat with GPT-5, Gemini 3 and more. Free to start." />
-        <link rel="canonical" href="https://aiassispro.lovable.app/" />
+        <title>Austech AI — Qwen-Gemini Hybrid Platform</title>
+        <meta name="description" content="Austech AI / Qwen-Gemini Hybrid - Multi-model AI chat, autonomous specialized agents, vector knowledge ingestion, and creative studio." />
+        <link rel="canonical" href={appLink("/")} />
         <meta property="og:type" content="website" />
-        <meta property="og:url" content="https://aiassispro.lovable.app/" />
-        <meta property="og:title" content="AI Assist Pro — Next-Gen AI Chat for Builders" />
-        <meta property="og:description" content="Stream AI answers grounded in your own documents. Multi-model chat with GPT-5, Gemini 3 and more." />
+        <meta property="og:url" content={appLink("/")} />
+        <meta property="og:title" content="Austech AI — Qwen-Gemini Hybrid Platform" />
+        <meta property="og:description" content="Multi-model AI chat, autonomous specialized agents, vector knowledge ingestion, and creative studio." />
         <meta property="og:image" content={OG_IMAGE} />
         <meta name="twitter:card" content="summary_large_image" />
-        <meta name="twitter:title" content="AI Assist Pro — Next-Gen AI Chat for Builders" />
-        <meta name="twitter:description" content="Stream AI answers grounded in your own documents. Multi-model chat with GPT-5, Gemini 3 and more." />
+        <meta name="twitter:title" content="Austech AI — Qwen-Gemini Hybrid Platform" />
+        <meta name="twitter:description" content="Multi-model AI chat, autonomous specialized agents, vector knowledge ingestion, and creative studio." />
         <meta name="twitter:image" content={OG_IMAGE} />
       </Helmet>
 

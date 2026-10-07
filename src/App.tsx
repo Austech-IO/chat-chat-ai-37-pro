@@ -20,6 +20,7 @@ import AdminPage from "@/pages/dashboard/AdminPage";
 
 import { AustechThemeProvider } from "@/hooks/useAustechTheme";
 import { ConversationsProvider } from "@/hooks/useConversations";
+import ErrorBoundary from "@/components/ErrorBoundary";
 
 const queryClient = new QueryClient();
 
@@ -46,33 +47,35 @@ const App = () => (
           <BrowserRouter>
             <AuthProvider>
               <ConversationsProvider>
-                <Routes>
-                  <Route path="/" element={<Landing />} />
-                  <Route path="/auth" element={<AuthPage />} />
+                <ErrorBoundary fallbackTitle="Application Error">
+                  <Routes>
+                    <Route path="/" element={<Landing />} />
+                    <Route path="/auth" element={<AuthPage />} />
 
-                  {/* Dashboard (source of truth) */}
-                  <Route path="/dashboard" element={<Protected><DashboardLayout /></Protected>}>
-                    <Route index element={<Navigate to="/dashboard/chat" replace />} />
-                    <Route path="chat" element={<Index />} />
-                    <Route path="agents" element={<AgentsPage />} />
-                    <Route path="memory" element={<MemoryPage />} />
-                    <Route path="knowledge" element={<KnowledgePage />} />
-                    <Route path="generate" element={<GeneratePage />} />
-                    <Route path="qwen" element={<QwenStudioPage />} />
-                    <Route path="settings" element={<SettingsPage />} />
-                    <Route path="admin" element={<AdminPage />} />
-                  </Route>
+                    {/* Dashboard (source of truth) */}
+                    <Route path="/dashboard" element={<Protected><DashboardLayout /></Protected>}>
+                      <Route index element={<Navigate to="/dashboard/chat" replace />} />
+                      <Route path="chat" element={<Index />} />
+                      <Route path="agents" element={<AgentsPage />} />
+                      <Route path="memory" element={<MemoryPage />} />
+                      <Route path="knowledge" element={<KnowledgePage />} />
+                      <Route path="generate" element={<GeneratePage />} />
+                      <Route path="qwen" element={<QwenStudioPage />} />
+                      <Route path="settings" element={<SettingsPage />} />
+                      <Route path="admin" element={<AdminPage />} />
+                    </Route>
 
-                  {/* Redirects from legacy routes */}
-                  <Route path="/chat" element={<Navigate to="/dashboard/chat" replace />} />
-                  <Route path="/agents" element={<Navigate to="/dashboard/agents" replace />} />
-                  <Route path="/admin" element={<Navigate to="/dashboard/admin" replace />} />
-                  <Route path="/generate" element={<Navigate to="/dashboard/generate" replace />} />
-                  <Route path="/qwen" element={<Navigate to="/dashboard/qwen" replace />} />
-                  <Route path="/settings" element={<Navigate to="/dashboard/settings" replace />} />
+                    {/* Redirects from legacy routes */}
+                    <Route path="/chat" element={<Navigate to="/dashboard/chat" replace />} />
+                    <Route path="/agents" element={<Navigate to="/dashboard/agents" replace />} />
+                    <Route path="/admin" element={<Navigate to="/dashboard/admin" replace />} />
+                    <Route path="/generate" element={<Navigate to="/dashboard/generate" replace />} />
+                    <Route path="/qwen" element={<Navigate to="/dashboard/qwen" replace />} />
+                    <Route path="/settings" element={<Navigate to="/dashboard/settings" replace />} />
 
-                  <Route path="*" element={<NotFound />} />
-                </Routes>
+                    <Route path="*" element={<NotFound />} />
+                  </Routes>
+                </ErrorBoundary>
               </ConversationsProvider>
             </AuthProvider>
           </BrowserRouter>
