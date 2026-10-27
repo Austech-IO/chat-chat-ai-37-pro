@@ -9,7 +9,7 @@ import { Switch } from "@/components/ui/switch";
 import { Label } from "@/components/ui/label";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { useToast } from "@/hooks/use-toast";
-import { supabase } from "@/integrations/supabase/client";
+import { supabase, getFunctionUrl, getFunctionHeaders } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
 import { useConversations } from "@/hooks/useConversations";
 import { useDailyUsage } from "@/hooks/useDailyUsage";
@@ -66,7 +66,7 @@ const QUICK_STARTERS = [
   },
 ];
 
-const CHAT_URL = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/chat`;
+const CHAT_URL = getFunctionUrl("chat");
 
 export default function Index() {
   const { toast } = useToast();
@@ -90,6 +90,8 @@ export default function Index() {
   const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const fallbackIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const justCreatedConvIdRef = useRef<string | null>(null);
 
   const [showScrollTop, setShowScrollTop] = useState(false);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
@@ -148,20 +150,42 @@ export default function Index() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, []);
 
-  // Sync with active topbar model if stored in localStorage
+  // Sync with active topbar model if stored in localStorage or dispatched
   useEffect(() => {
-    const handleStorage = () => {
+    const handleModelChange = () => {
       const stored = localStorage.getItem("austech_active_model");
       if (stored && stored !== selectedModel) {
         setSelectedModel(stored);
       }
     };
-    window.addEventListener("storage", handleStorage);
-    return () => window.removeEventListener("storage", handleStorage);
+    window.addEventListener("storage", handleModelChange);
+    window.addEventListener("austech_model_change", handleModelChange);
+    return () => {
+      window.removeEventListener("storage", handleModelChange);
+      window.removeEventListener("austech_model_change", handleModelChange);
+    };
   }, [selectedModel]);
+
+  // Clean up streaming timers and abort controllers on unmount
+  useEffect(() => {
+    return () => {
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
+      if (fallbackIntervalRef.current) {
+        clearInterval(fallbackIntervalRef.current);
+      }
+    };
+  }, []);
 
   // Load messages when active conversation changes
   useEffect(() => {
+    if (justCreatedConvIdRef.current && justCreatedConvIdRef.current === convs.activeId) {
+      // Retain messages for the newly initiated thread instead of wiping state
+      justCreatedConvIdRef.current = null;
+      return;
+    }
+
     const load = async () => {
       if (!convs.activeId) {
         setMessages([]);
@@ -195,6 +219,11 @@ export default function Index() {
   const handleStop = () => {
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    if (fallbackIntervalRef.current) {
+      clearInterval(fallbackIntervalRef.current);
+      fallbackIntervalRef.current = null;
     }
     setIsStreaming(false);
   };
@@ -268,6 +297,7 @@ export default function Index() {
       if (!convId) {
         convId = "temp-" + Date.now();
       }
+      justCreatedConvIdRef.current = convId;
     }
 
     try {
@@ -349,6 +379,7 @@ export default function Index() {
 
     const controller = new AbortController();
     abortControllerRef.current = controller;
+    let isFallbackRunning = false;
 
     try {
       const {
@@ -360,11 +391,7 @@ export default function Index() {
 
       const resp = await fetch(CHAT_URL, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${session?.access_token ?? ""}`,
-          apikey: import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY,
-        },
+        headers: getFunctionHeaders(session?.access_token),
         body: JSON.stringify({
           messages: next,
           model: backendModel,
@@ -452,24 +479,33 @@ export default function Index() {
         // User aborted
       } else {
         // Direct OpenRouter or Fallback Stream
+        isFallbackRunning = true;
         const modelLabel = activeModelObj.label;
         const fallbackText = `Here is how I would approach that using **${modelLabel}**.\n\n## Recommendation\nStart from the core interaction, then layer in structure around it — ensuring the conversation remains the visual focus.\n\n- Keep primary surfaces calm and content-first\n- Ground responses in uploaded knowledge and vector memory\n- Reserve accent colors (\`#4F5D9B\`) for key interaction moments\n\n\`\`\`typescript\n// Generated with ${modelLabel} via Austech AI\nconst response = await generate({\n  prompt: "${text.replace(/"/g, '\\"')}",\n  model: "${selectedModel}",\n});\n\`\`\`\n\nWould you like me to refine any details or expand this architecture?`;
 
+        if (fallbackIntervalRef.current) {
+          clearInterval(fallbackIntervalRef.current);
+        }
         let i = 0;
-        const interval = setInterval(() => {
-          i += Math.max(3, Math.floor(fallbackText.length / 35));
+        const chunkSize = Math.max(3, Math.floor(fallbackText.length / 35));
+        fallbackIntervalRef.current = setInterval(() => {
+          i += chunkSize;
           if (i >= fallbackText.length) {
-            clearInterval(interval);
+            if (fallbackIntervalRef.current) {
+              clearInterval(fallbackIntervalRef.current);
+              fallbackIntervalRef.current = null;
+            }
             upsert(fallbackText.slice(assistantSoFar.length));
             setIsStreaming(false);
           } else {
             upsert(fallbackText.slice(assistantSoFar.length, i));
           }
         }, 22);
-        return;
       }
     } finally {
-      setIsStreaming(false);
+      if (!isFallbackRunning) {
+        setIsStreaming(false);
+      }
       abortControllerRef.current = null;
       usage.refresh();
     }

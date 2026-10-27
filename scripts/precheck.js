@@ -105,9 +105,10 @@ if (!fs.existsSync(dotEnvPath)) {
 
 console.log("\nChecking required environment variables:");
 for (const item of REQUIRED_VARS) {
-  const val = envValues[item.key];
-  const isSet = Boolean(val && val.trim().length > 0);
-  const isPlaceholder = !isSet || val.includes("placeholder") || val === "";
+  const rawVal = envValues[item.key];
+  const val = typeof rawVal === "string" ? rawVal.trim() : rawVal != null ? String(rawVal).trim() : "";
+  const isSet = Boolean(val.length > 0);
+  const isPlaceholder = !isSet || val.includes("placeholder");
 
   if (isSet && !isPlaceholder) {
     const masked = val.length > 12 ? `${val.slice(0, 6)}...${val.slice(-4)}` : "***";
@@ -123,11 +124,23 @@ for (const item of REQUIRED_VARS) {
 
 console.log("\nChecking optional environment variables:");
 for (const item of OPTIONAL_VARS) {
-  const val = envValues[item.key];
-  if (val && val.trim().length > 0) {
-    console.log(`  ✓ ${item.key.padEnd(26)} [CONFIGURED]`);
+  const rawVal = envValues[item.key];
+  const val = typeof rawVal === "string" ? rawVal.trim() : rawVal != null ? String(rawVal).trim() : "";
+  if (val.length > 0) {
+    let displayVal = "";
+    if (item.key === "VITE_APP_URL") {
+      try {
+        const parsed = new URL(val);
+        displayVal = ` (${parsed.origin})`;
+      } catch {
+        displayVal = ` (${val.length > 20 ? val.slice(0, 20) + "..." : val})`;
+      }
+    } else {
+      displayVal = val.length > 12 ? ` (${val.slice(0, 6)}...${val.slice(-4)})` : "";
+    }
+    console.log(`  ✓ ${item.key.padEnd(26)} [CONFIGURED]${displayVal}`);
   } else {
-    console.log(`  - ${item.key.padEnd(26)} [NOT SET] (Optional)`);
+    console.log(`  - ${item.key.padEnd(26)} [NOT SET] (Optional: ${item.description})`);
   }
 }
 

@@ -44,7 +44,12 @@ const App = () => (
         <TooltipProvider>
           <Toaster />
           <Sonner />
-          <BrowserRouter>
+          <BrowserRouter
+            future={{
+              v7_startTransition: true,
+              v7_relativeSplatPath: true,
+            }}
+          >
             <AuthProvider>
               <ConversationsProvider>
                 <ErrorBoundary fallbackTitle="Application Error">
@@ -56,22 +61,37 @@ const App = () => (
                     <Route path="/dashboard" element={<Protected><DashboardLayout /></Protected>}>
                       <Route index element={<Navigate to="/dashboard/chat" replace />} />
                       <Route path="chat" element={<Index />} />
+                      <Route path="chat/*" element={<Index />} />
                       <Route path="agents" element={<AgentsPage />} />
+                      <Route path="agents/*" element={<AgentsPage />} />
                       <Route path="memory" element={<MemoryPage />} />
+                      <Route path="memory/*" element={<MemoryPage />} />
                       <Route path="knowledge" element={<KnowledgePage />} />
+                      <Route path="knowledge/*" element={<KnowledgePage />} />
                       <Route path="generate" element={<GeneratePage />} />
+                      <Route path="generate/*" element={<GeneratePage />} />
                       <Route path="qwen" element={<QwenStudioPage />} />
+                      <Route path="qwen/*" element={<QwenStudioPage />} />
                       <Route path="settings" element={<SettingsPage />} />
+                      <Route path="settings/*" element={<SettingsPage />} />
                       <Route path="admin" element={<AdminPage />} />
+                      <Route path="admin/*" element={<AdminPage />} />
+                      <Route path="*" element={<Navigate to="/dashboard/chat" replace />} />
                     </Route>
 
                     {/* Redirects from legacy routes */}
                     <Route path="/chat" element={<Navigate to="/dashboard/chat" replace />} />
+                    <Route path="/chat/*" element={<Navigate to="/dashboard/chat" replace />} />
                     <Route path="/agents" element={<Navigate to="/dashboard/agents" replace />} />
+                    <Route path="/agents/*" element={<Navigate to="/dashboard/agents" replace />} />
                     <Route path="/admin" element={<Navigate to="/dashboard/admin" replace />} />
+                    <Route path="/admin/*" element={<Navigate to="/dashboard/admin" replace />} />
                     <Route path="/generate" element={<Navigate to="/dashboard/generate" replace />} />
+                    <Route path="/generate/*" element={<Navigate to="/dashboard/generate" replace />} />
                     <Route path="/qwen" element={<Navigate to="/dashboard/qwen" replace />} />
+                    <Route path="/qwen/*" element={<Navigate to="/dashboard/qwen" replace />} />
                     <Route path="/settings" element={<Navigate to="/dashboard/settings" replace />} />
+                    <Route path="/settings/*" element={<Navigate to="/dashboard/settings" replace />} />
 
                     <Route path="*" element={<NotFound />} />
                   </Routes>

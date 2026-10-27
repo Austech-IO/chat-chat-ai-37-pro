@@ -3,8 +3,29 @@ import { createClient } from '@supabase/supabase-js';
 import type { Database } from './types';
 import { brokeredPreviewStorage } from './previewAuthStorage';
 
-const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || "https://placeholder-project.supabase.co";
-const SUPABASE_PUBLISHABLE_KEY = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY || "placeholder-anon-key";
+export const SUPABASE_URL = (
+  import.meta.env.VITE_SUPABASE_URL || "https://placeholder-project.supabase.co"
+).replace(/\/+$/, "");
+
+export const SUPABASE_PUBLISHABLE_KEY =
+  import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+  import.meta.env.VITE_SUPABASE_ANON_KEY ||
+  "placeholder-anon-key";
+
+export function getFunctionUrl(functionName: string): string {
+  return `${SUPABASE_URL}/functions/v1/${functionName}`;
+}
+
+export function getFunctionHeaders(sessionToken?: string | null): Record<string, string> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    apikey: SUPABASE_PUBLISHABLE_KEY,
+  };
+  if (sessionToken) {
+    headers["Authorization"] = `Bearer ${sessionToken}`;
+  }
+  return headers;
+}
 
 // Import the supabase client like this:
 // import { supabase } from "@/integrations/supabase/client";

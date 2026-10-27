@@ -133,6 +133,7 @@ export default function DashboardLayout() {
   const handleSelectModel = (modelId: string) => {
     setTopbarModel(modelId);
     localStorage.setItem("austech_active_model", modelId);
+    window.dispatchEvent(new Event("austech_model_change"));
     setModelDropdownOpen(false);
     toast({ title: "Active model updated", description: `Switched to ${modelId}` });
   };
