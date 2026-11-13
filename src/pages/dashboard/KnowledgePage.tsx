@@ -1,15 +1,20 @@
 import { useRef, useState } from "react";
 import {
   Upload, Trash2, Loader2, CheckCircle2, AlertCircle, FileText, BookOpen,
-  Sparkles, Layers, Cpu, Eye, ExternalLink,
+  Sparkles, Layers, Cpu, Eye, ExternalLink, FileArchive, Terminal,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import {
   Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription,
 } from "@/components/ui/dialog";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useDocuments, type DocumentRow } from "@/hooks/useDocuments";
 import { useToast } from "@/hooks/use-toast";
+import { LocalRagManager } from "@/components/LocalRagManager";
+import JSZip from "jszip";
+import { isAllowedFile } from "@/lib/localRag";
+import { useNavigate } from "react-router-dom";
 
 function formatSize(bytes: number | null) {
   if (!bytes) return "";
@@ -21,6 +26,7 @@ function formatSize(bytes: number | null) {
 export default function KnowledgePage() {
   const { documents, upload, remove, loading } = useDocuments();
   const { toast } = useToast();
+  const navigate = useNavigate();
   const inputRef = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const [drag, setDrag] = useState(false);
@@ -31,8 +37,34 @@ export default function KnowledgePage() {
     setBusy(true);
     for (const file of Array.from(files)) {
       try {
-        await upload(file);
-        toast({ title: "Uploaded & Queued", description: `${file.name} is being chunked into 1536-dim vector embeddings.` });
+        const isZip =
+          file.name.toLowerCase().endsWith(".zip") ||
+          file.type === "application/zip" ||
+          file.type === "application/x-zip-compressed";
+
+        if (isZip) {
+          toast({ title: "Extracting Zip Archive", description: `Unpacking ${file.name}...` });
+          const zip = await JSZip.loadAsync(await file.arrayBuffer());
+          const entries = Object.values(zip.files).filter(
+            (entry) => !entry.dir && isAllowedFile(entry.name)
+          );
+
+          let added = 0;
+          for (const entry of entries) {
+            const content = await entry.async("string");
+            if (content.trim().length > 15) {
+              const safeName = entry.name.replace(/[/\\?%*:|"<>]/g, "_");
+              const subBlob = new Blob([content], { type: "text/plain" });
+              const subFile = new File([subBlob], safeName, { type: "text/plain" });
+              await upload(subFile);
+              added++;
+            }
+          }
+          toast({ title: "Zip Processed", description: `Extracted & queued ${added} files from ${file.name}.` });
+        } else {
+          await upload(file);
+          toast({ title: "Uploaded & Queued", description: `${file.name} is being chunked into 1536-dim vector embeddings.` });
+        }
       } catch (e) {
         toast({
           title: "Upload failed",
@@ -101,8 +133,26 @@ Every response synthesized against this document references chunks using strict 
         </Button>
       </header>
 
-      {/* Vector Engine Telemetry Banner */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--border)] bg-[var(--surface2)] p-4 text-xs">
+      {/* Tabs Switcher: Local RAG vs Cloud Knowledge */}
+      <Tabs defaultValue="local" className="space-y-6">
+        <TabsList className="bg-[var(--surface2)] border border-[var(--border)] p-1 rounded-xl">
+          <TabsTrigger value="local" className="text-xs gap-1.5 data-[state=active]:bg-[var(--surface)] data-[state=active]:text-[var(--text)]">
+            <FileArchive className="h-3.5 w-3.5 text-[var(--accent)]" />
+            Local Codebase RAG (Ollama & Zip)
+          </TabsTrigger>
+          <TabsTrigger value="cloud" className="text-xs gap-1.5 data-[state=active]:bg-[var(--surface)] data-[state=active]:text-[var(--text)]">
+            <Cpu className="h-3.5 w-3.5 text-emerald-500" />
+            Cloud Knowledge Base (pgvector)
+          </TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="local" className="space-y-6 focus:outline-none">
+          <LocalRagManager onSelectLocalModel={() => navigate("/dashboard/chat")} />
+        </TabsContent>
+
+        <TabsContent value="cloud" className="space-y-6 focus:outline-none">
+          {/* Vector Engine Telemetry Banner */}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--border)] bg-[var(--surface2)] p-4 text-xs">
         <div className="flex items-center gap-3">
           <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[var(--accent)]/15 text-[var(--accent)]">
             <Cpu className="h-4 w-4" />
@@ -233,6 +283,8 @@ Every response synthesized against this document references chunks using strict 
           </div>
         )}
       </div>
+    </TabsContent>
+  </Tabs>
 
       {/* Chunk Inspector Dialog */}
       <Dialog open={!!inspectDoc} onOpenChange={(open) => !open && setInspectDoc(null)}>

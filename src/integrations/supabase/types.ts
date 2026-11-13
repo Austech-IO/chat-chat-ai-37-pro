@@ -260,25 +260,31 @@ export type Database = {
       }
       user_api_keys: {
         Row: {
-          api_key: string
+          api_key: string | null
           created_at: string
+          encrypted_api_key: string | null
           id: string
+          key_hint: string | null
           provider: string
           updated_at: string
           user_id: string
         }
         Insert: {
-          api_key: string
+          api_key?: string | null
           created_at?: string
+          encrypted_api_key?: string | null
           id?: string
+          key_hint?: string | null
           provider: string
           updated_at?: string
           user_id: string
         }
         Update: {
-          api_key?: string
+          api_key?: string | null
           created_at?: string
+          encrypted_api_key?: string | null
           id?: string
+          key_hint?: string | null
           provider?: string
           updated_at?: string
           user_id?: string
@@ -369,6 +375,23 @@ export type Database = {
           score: number
           similarity: number
         }[]
+      }
+      delete_user_api_key: {
+        Args: { p_provider: string }
+        Returns: boolean
+      }
+      list_user_api_key_status: {
+        Args: Record<PropertyKey, never>
+        Returns: {
+          has_key: boolean
+          key_hint: string | null
+          provider: string
+          updated_at: string
+        }[]
+      }
+      upsert_user_api_key: {
+        Args: { p_api_key: string; p_provider: string }
+        Returns: string
       }
       match_memories: {
         Args: {

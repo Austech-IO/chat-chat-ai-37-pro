@@ -24,6 +24,7 @@ const WORKSPACE_NAV = [
 
 const TOPBAR_MODELS = [
   { id: "Auto", label: "✦ Auto", provider: "Smart Hybrid" },
+  { id: "ollama/qwen2.5-coder:7b", label: "Qwen 2.5 Coder (Local RAG)", provider: "Local Ollama" },
   { id: "google/gemini-3-flash-preview", label: "Gemini 3 Flash", provider: "Google" },
   { id: "google/gemini-2.5-pro", label: "Gemini 2.5 Pro", provider: "Google" },
   { id: "qwen-max", label: "Qwen Max", provider: "Alibaba" },

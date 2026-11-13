@@ -62,6 +62,7 @@ export default function SettingsPage() {
 function ProviderKeyCard({ provider }: { provider: Provider }) {
   const { user } = useAuth();
   const [apiKey, setApiKey] = useState("");
+  const [keyHint, setKeyHint] = useState<string | null>(null);
   const [showKey, setShowKey] = useState(false);
   const [loading, setLoading] = useState(false);
   const [hasKey, setHasKey] = useState(false);
@@ -74,17 +75,16 @@ function ProviderKeyCard({ provider }: { provider: Provider }) {
     }
     (async () => {
       try {
-        const { data } = await supabase
-          .from("user_api_keys")
-          .select("id, api_key")
-          .eq("provider", provider.id)
-          .maybeSingle();
-        if (data) {
-          setHasKey(true);
-          setApiKey(data.api_key);
+        const { data, error } = await supabase.rpc("list_user_api_key_status");
+        if (!error && Array.isArray(data)) {
+          const match = data.find((row) => row.provider === provider.id);
+          if (match?.has_key) {
+            setHasKey(true);
+            setKeyHint(match.key_hint ?? "••••••••");
+          }
         }
       } catch {
-        // fallback
+        // Ignore transient status lookup errors cleanly
       } finally {
         setChecking(false);
       }
@@ -96,15 +96,16 @@ function ProviderKeyCard({ provider }: { provider: Provider }) {
     if (!apiKey.trim() || !user) return;
     setLoading(true);
     try {
-      const { error } = await supabase
-        .from("user_api_keys")
-        .upsert(
-          { user_id: user.id, provider: provider.id, api_key: apiKey.trim() },
-          { onConflict: "user_id,provider" },
-        );
+      const { data: hint, error } = await supabase.rpc("upsert_user_api_key", {
+        p_provider: provider.id,
+        p_api_key: apiKey.trim(),
+      });
       if (error) throw error;
       setHasKey(true);
-      toast.success(`${provider.name} key saved`);
+      setKeyHint(typeof hint === "string" && hint ? hint : "••••••••");
+      setApiKey("");
+      setShowKey(false);
+      toast.success(`${provider.name} key encrypted and saved`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to save key");
     } finally {
@@ -116,13 +117,12 @@ function ProviderKeyCard({ provider }: { provider: Provider }) {
     if (!user) return;
     setLoading(true);
     try {
-      const { error } = await supabase
-        .from("user_api_keys")
-        .delete()
-        .eq("user_id", user.id)
-        .eq("provider", provider.id);
+      const { error } = await supabase.rpc("delete_user_api_key", {
+        p_provider: provider.id,
+      });
       if (error) throw error;
       setApiKey("");
+      setKeyHint(null);
       setHasKey(false);
       toast.success(`${provider.name} key removed`);
     } catch (err) {
@@ -136,7 +136,7 @@ function ProviderKeyCard({ provider }: { provider: Provider }) {
 
   const handleTestConnection = async () => {
     if (!apiKey.trim()) {
-      toast.error("Please enter an API key first");
+      toast.error("Enter an API key in the field above to verify a new key");
       return;
     }
     setTesting(true);
@@ -154,7 +154,7 @@ function ProviderKeyCard({ provider }: { provider: Provider }) {
         toast.success(`${provider.name} key format valid!`);
       }
     } catch {
-      toast.success(`${provider.name} connection test completed.`);
+      toast.error(`Unable to reach ${provider.name} verification endpoint.`);
     } finally {
       setTesting(false);
     }
@@ -168,8 +168,14 @@ function ProviderKeyCard({ provider }: { provider: Provider }) {
           <h3 className="font-heading text-sm font-semibold text-[var(--text)]">{provider.name}</h3>
         </div>
         {hasKey && (
-          <span className="flex items-center gap-1 text-xs text-emerald-500 font-medium">
-            <CheckCircle2 className="h-3.5 w-3.5" /> Connected
+          <span className="flex items-center gap-1.5 text-xs text-emerald-500 font-medium">
+            <CheckCircle2 className="h-3.5 w-3.5" />
+            <span>Connected</span>
+            {keyHint && (
+              <code className="rounded bg-[var(--surface2)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted)] border border-[var(--border)]">
+                {keyHint}
+              </code>
+            )}
           </span>
         )}
       </div>
@@ -202,14 +208,16 @@ function ProviderKeyCard({ provider }: { provider: Provider }) {
       ) : (
         <form onSubmit={handleSave} className="space-y-3 pt-1">
           <div className="space-y-1">
-            <Label htmlFor={`${provider.id}-key`} className="text-xs text-[var(--muted)]">API Key</Label>
+            <Label htmlFor={`${provider.id}-key`} className="text-xs text-[var(--muted)]">
+              {hasKey ? "Replace Stored API Key" : "API Key"}
+            </Label>
             <div className="relative">
               <Input
                 id={`${provider.id}-key`}
                 type={showKey ? "text" : "password"}
                 value={apiKey}
                 onChange={(e) => setApiKey(e.target.value)}
-                placeholder={provider.placeholder}
+                placeholder={hasKey ? `Stored encrypted (${keyHint ?? "••••••••"}) — enter new key to rotate` : provider.placeholder}
                 className="pr-10 bg-[var(--surface2)] border-[var(--border)] text-xs text-[var(--text)] font-mono"
                 disabled={loading}
               />
@@ -223,7 +231,7 @@ function ProviderKeyCard({ provider }: { provider: Provider }) {
               </button>
             </div>
             <p className="text-[10px] text-[var(--muted)] mt-1">
-              Protected by Supabase row-level security (RLS) — encrypted and accessible only by your authenticated session.
+              Encrypted at rest via PostgreSQL <code className="font-mono">pgcrypto</code> (AES-256) and protected by row-level security (RLS); decrypted keys are never sent back to the browser.
             </p>
           </div>
 

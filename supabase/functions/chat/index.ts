@@ -62,7 +62,8 @@ function buildSystemPrompt(
   };
   const modeRules: Record<string, string> = {
     dev: "MODE: DEV. Return ONLY valid raw code. No prose, no markdown fences.",
-    regular: "MODE: REGULAR. Clear, well-structured explanations with markdown when helpful.",
+    regular:
+      "MODE: REGULAR. Clear, well-structured explanations with markdown when helpful. When using markdown tables, keep them compact with 2-3 essential columns or key-value pairs for narrow viewports.",
   };
 
   const memBlock = memories.length
@@ -230,14 +231,31 @@ Deno.serve(async (req: Request) => {
       }
     };
 
-    if (provider === "qwen") {
+    const resolveUserProviderKey = async (keyProvider: "dashscope" | "openrouter"): Promise<string | null> => {
+      const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+      if (serviceKey) {
+        const adminClient = createClient(SUPABASE_URL, serviceKey);
+        const { data: decryptedKey, error: rpcErr } = await adminClient.rpc(
+          "get_decrypted_user_api_key",
+          { p_user_id: userData.user.id, p_provider: keyProvider },
+        );
+        if (!rpcErr) {
+          return typeof decryptedKey === "string" && decryptedKey.length > 0 ? decryptedKey : null;
+        }
+      }
+
       const { data: keyRow } = await supabase
         .from("user_api_keys")
         .select("api_key")
         .eq("user_id", userData.user.id)
-        .eq("provider", "dashscope")
+        .eq("provider", keyProvider)
         .maybeSingle();
-      if (!keyRow?.api_key) {
+      return keyRow?.api_key || null;
+    };
+
+    if (provider === "qwen") {
+      const dashscopeKey = await resolveUserProviderKey("dashscope");
+      if (!dashscopeKey) {
         return new Response(
           JSON.stringify({ error: "Qwen requires a Dashscope API key. Add it in Settings." }),
           { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } },
@@ -245,17 +263,12 @@ Deno.serve(async (req: Request) => {
       }
       await tryFetch(
         "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
-        { Authorization: `Bearer ${keyRow.api_key}` },
+        { Authorization: `Bearer ${dashscopeKey}` },
         model,
       );
     } else if (provider === "openrouter") {
-      const { data: keyRow } = await supabase
-        .from("user_api_keys")
-        .select("api_key")
-        .eq("user_id", userData.user.id)
-        .eq("provider", "openrouter")
-        .maybeSingle();
-      if (!keyRow?.api_key) {
+      const openrouterKey = await resolveUserProviderKey("openrouter");
+      if (!openrouterKey) {
         return new Response(
           JSON.stringify({ error: "This model requires an OpenRouter API key. Add it in Settings." }),
           { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } },
@@ -264,7 +277,7 @@ Deno.serve(async (req: Request) => {
       await tryFetch(
         "https://openrouter.ai/api/v1/chat/completions",
         {
-          Authorization: `Bearer ${keyRow.api_key}`,
+          Authorization: `Bearer ${openrouterKey}`,
           "HTTP-Referer": "https://austech.ai",
           "X-Title": "Austech AI Workspace",
         },

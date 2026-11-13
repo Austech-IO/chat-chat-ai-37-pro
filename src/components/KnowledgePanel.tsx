@@ -4,7 +4,9 @@ import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { useDocuments } from "@/hooks/useDocuments";
 import { useToast } from "@/hooks/use-toast";
-import { BookOpen, Upload, Trash2, Loader2, CheckCircle2, AlertCircle, FileText } from "lucide-react";
+import { BookOpen, Upload, Trash2, Loader2, CheckCircle2, AlertCircle, FileText, FileArchive } from "lucide-react";
+import JSZip from "jszip";
+import { isAllowedFile } from "@/lib/localRag";
 
 function formatSize(bytes: number | null) {
   if (!bytes) return "";
@@ -25,8 +27,34 @@ export function KnowledgePanel() {
     setBusy(true);
     for (const file of Array.from(files)) {
       try {
-        await upload(file);
-        toast({ title: "Uploaded", description: `${file.name} is being processed.` });
+        const isZip =
+          file.name.toLowerCase().endsWith(".zip") ||
+          file.type === "application/zip" ||
+          file.type === "application/x-zip-compressed";
+
+        if (isZip) {
+          toast({ title: "Extracting Zip Archive", description: `Unpacking ${file.name}...` });
+          const zip = await JSZip.loadAsync(await file.arrayBuffer());
+          const entries = Object.values(zip.files).filter(
+            (entry) => !entry.dir && isAllowedFile(entry.name)
+          );
+
+          let added = 0;
+          for (const entry of entries) {
+            const content = await entry.async("string");
+            if (content.trim().length > 15) {
+              const safeName = entry.name.replace(/[/\\?%*:|"<>]/g, "_");
+              const subBlob = new Blob([content], { type: "text/plain" });
+              const subFile = new File([subBlob], safeName, { type: "text/plain" });
+              await upload(subFile);
+              added++;
+            }
+          }
+          toast({ title: "Zip Processed", description: `Extracted & queued ${added} files from ${file.name}.` });
+        } else {
+          await upload(file);
+          toast({ title: "Uploaded", description: `${file.name} is being processed.` });
+        }
       } catch (e) {
         toast({
           title: "Upload failed",
@@ -93,7 +121,7 @@ export function KnowledgePanel() {
               type="file"
               hidden
               multiple
-              accept=".txt,.md,.json,.csv,.pdf"
+              accept=".zip,.txt,.md,.js,.ts,.json,.pdf,application/zip"
               onChange={(e) => handleFiles(e.target.files)}
             />
           </div>

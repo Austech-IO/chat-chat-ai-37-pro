@@ -1,25 +1,32 @@
-import { useState, useRef } from "react";
-import ReactMarkdown from "react-markdown";
+import { useState, useRef, useEffect, useCallback } from "react";
 import {
-  Briefcase, Search, Megaphone, Mail, Sparkles, Loader2, Copy, Check, Download,
-  Send, RefreshCw, FileText, UserCheck, TrendingUp, Compass, Target, MessageSquare,
-  Layers, Sliders, ArrowRight,
+  Briefcase, Search, Megaphone, Mail, Sparkles, Loader2, Copy, Check,
+  RefreshCw, MessageSquare, AlertTriangle, X, Square,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Badge } from "@/components/ui/badge";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { supabase } from "@/integrations/supabase/client";
+import { supabase, getFunctionUrl, getFunctionHeaders } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { useConversations } from "@/hooks/useConversations";
+import { StreamingMarkdown } from "@/components/StreamingMarkdown";
+import { useSmoothedStream } from "@/hooks/useSmoothedStream";
+import {
+  parseChatErrorResponse,
+  classifyStreamNetworkError,
+  type ChatErrorBanner,
+} from "@/lib/chatStream";
+import {
+  buildAgentRequestPayload,
+  consumePlainTextStream,
+  type AgentType,
+} from "@/lib/agentStream";
 
-const AGENT_URL = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/agent`;
-
-type AgentType = "career" | "research" | "marketing" | "email";
+const AGENT_URL = getFunctionUrl("agent");
 
 export default function AgentsPage() {
   const [activeAgent, setActiveAgent] = useState<AgentType>("career");
@@ -114,7 +121,7 @@ function AgentTabButton({
           <Icon className="h-4 w-4" />
         </div>
         {active && (
-          <span className="flex h-2 w-2 rounded-full bg-[var(--accent)] animate-pulse" />
+          <span className="h-2 w-2 rounded-full bg-[var(--accent)]" />
         )}
       </div>
       <h3 className="font-heading text-sm font-semibold text-[var(--text)]">{title}</h3>
@@ -131,23 +138,20 @@ function CareerAgentView() {
   const [resumeText, setResumeText] = useState("");
   const [targetRole, setTargetRole] = useState("Staff Software Engineer");
   const [companyContext, setCompanyContext] = useState("");
-  const [output, setOutput] = useState("");
-  const [loading, setLoading] = useState(false);
-  const { runAgent } = useAgentRunner();
+  const runner = useAgentRunner();
 
-  const handleExecute = async () => {
-    let prompt = "";
+  const buildPrompt = () => {
     if (task === "resume") {
-      prompt = `Role target: ${targetRole}\nCompany: ${companyContext}\n\nResume content:\n${resumeText}`;
-    } else if (task === "interview") {
-      prompt = `Conduct an interview prep simulator for target role: "${targetRole}" at company "${companyContext}". Include behavioral (STAR) and technical architecture questions with sample answers.`;
-    } else {
-      prompt = `Provide a comprehensive 90-day career roadmap and positioning strategy for a candidate aiming for "${targetRole}" at "${companyContext || 'top tech tier'}". Include skill gaps, positioning, and high-impact actions.`;
+      return `Role target: ${targetRole}\nCompany: ${companyContext}\n\nResume content:\n${resumeText}`;
     }
+    if (task === "interview") {
+      return `Conduct an interview prep simulator for target role: "${targetRole}" at company "${companyContext}". Include behavioral (STAR) and technical architecture questions with sample answers.`;
+    }
+    return `Provide a comprehensive 90-day career roadmap and positioning strategy for a candidate aiming for "${targetRole}" at "${companyContext || "top tech tier"}". Include skill gaps, positioning, and high-impact actions.`;
+  };
 
-    setLoading(true);
-    await runAgent("career", task, prompt, (chunk) => setOutput(chunk));
-    setLoading(false);
+  const handleExecute = async (overridePrompt?: string) => {
+    await runner.runAgent("career", task, overridePrompt ?? buildPrompt());
   };
 
   return (
@@ -208,22 +212,26 @@ function CareerAgentView() {
 
           <Button
             type="button"
-            onClick={handleExecute}
-            disabled={loading}
+            onClick={() => handleExecute()}
+            disabled={runner.loading}
             className="w-full bg-[var(--accent)] text-white hover:opacity-90 shadow-sm gap-2"
           >
-            {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-            {loading ? "Simulating Career Agent…" : `Run ${task === "resume" ? "Resume Breakdown" : task === "interview" ? "Interview Simulator" : "Career Roadmap"}`}
+            {runner.loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
+            {runner.loading ? "Running Career Agent…" : `Run ${task === "resume" ? "Resume Breakdown" : task === "interview" ? "Interview Simulator" : "Career Roadmap"}`}
           </Button>
         </div>
       </div>
 
       {/* Output Panel */}
-      <div className="lg:col-span-7">
+      <div className="lg:col-span-7 min-w-0">
         <AgentOutputDisplay
           title="Career Strategy Output"
-          content={output}
-          loading={loading}
+          content={runner.output}
+          loading={runner.loading}
+          error={runner.error}
+          onDismissError={runner.clearError}
+          onRetry={(retryPrompt) => handleExecute(retryPrompt)}
+          onStop={runner.stop}
           placeholder="Select a module, configure your target role, and click Run to generate a tailored career analysis."
         />
       </div>
@@ -238,15 +246,11 @@ function ResearchAgentView() {
   const [task, setTask] = useState<"synthesize" | "search" | "summary">("synthesize");
   const [topic, setTopic] = useState("");
   const [materials, setMaterials] = useState("");
-  const [output, setOutput] = useState("");
-  const [loading, setLoading] = useState(false);
-  const { runAgent } = useAgentRunner();
+  const runner = useAgentRunner();
 
-  const handleExecute = async () => {
-    const prompt = `Topic / Hypothesis: ${topic}\n\nSource Materials & Notes:\n${materials}`;
-    setLoading(true);
-    await runAgent("research", task, prompt, (chunk) => setOutput(chunk));
-    setLoading(false);
+  const handleExecute = async (overridePrompt?: string) => {
+    const prompt = overridePrompt ?? `Topic / Hypothesis: ${topic}\n\nSource Materials & Notes:\n${materials}`;
+    await runner.runAgent("research", task, prompt);
   };
 
   return (
@@ -290,21 +294,25 @@ function ResearchAgentView() {
 
           <Button
             type="button"
-            onClick={handleExecute}
-            disabled={loading || (!topic.trim() && !materials.trim())}
+            onClick={() => handleExecute()}
+            disabled={runner.loading || (!topic.trim() && !materials.trim())}
             className="w-full bg-[var(--accent)] text-white hover:opacity-90 shadow-sm gap-2"
           >
-            {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />}
-            {loading ? "Synthesizing Research…" : "Synthesize Deep Research"}
+            {runner.loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />}
+            {runner.loading ? "Synthesizing Research…" : "Synthesize Deep Research"}
           </Button>
         </div>
       </div>
 
-      <div className="lg:col-span-7">
+      <div className="lg:col-span-7 min-w-0">
         <AgentOutputDisplay
           title="Research Brief & Findings"
-          content={output}
-          loading={loading}
+          content={runner.output}
+          loading={runner.loading}
+          error={runner.error}
+          onDismissError={runner.clearError}
+          onRetry={(retryPrompt) => handleExecute(retryPrompt)}
+          onStop={runner.stop}
           placeholder="Provide a research topic and source materials to generate a structured synthesis with contradictions and key findings."
         />
       </div>
@@ -321,18 +329,14 @@ function MarketingAgentView() {
   const [targetAudience, setTargetAudience] = useState("Developers, CTOs, and Product Builders");
   const [coreOffer, setCoreOffer] = useState("A hybrid Qwen-Gemini workspace that runs models, memory, and specialized agents.");
   const [sampleVoice, setSampleVoice] = useState("Concise, technical, confident, zero fluff, elegant.");
-  const [output, setOutput] = useState("");
-  const [loading, setLoading] = useState(false);
-  const { runAgent } = useAgentRunner();
+  const runner = useAgentRunner();
 
-  const handleExecute = async () => {
-    let prompt = `Product: ${productName}\nAudience: ${targetAudience}\nOffer/Message: ${coreOffer}`;
-    if (task === "voice") {
+  const handleExecute = async (overridePrompt?: string) => {
+    let prompt = overridePrompt ?? `Product: ${productName}\nAudience: ${targetAudience}\nOffer/Message: ${coreOffer}`;
+    if (!overridePrompt && task === "voice") {
       prompt += `\n\nBrand Voice Guidelines:\n${sampleVoice}`;
     }
-    setLoading(true);
-    await runAgent("marketing", task, prompt, (chunk) => setOutput(chunk));
-    setLoading(false);
+    await runner.runAgent("marketing", task, prompt);
   };
 
   return (
@@ -398,21 +402,25 @@ function MarketingAgentView() {
 
           <Button
             type="button"
-            onClick={handleExecute}
-            disabled={loading || !productName.trim()}
+            onClick={() => handleExecute()}
+            disabled={runner.loading || !productName.trim()}
             className="w-full bg-[var(--accent)] text-white hover:opacity-90 shadow-sm gap-2"
           >
-            {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Megaphone className="h-4 w-4" />}
-            {loading ? "Generating Campaign Assets…" : "Generate Marketing Package"}
+            {runner.loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Megaphone className="h-4 w-4" />}
+            {runner.loading ? "Generating Campaign Assets…" : "Generate Marketing Package"}
           </Button>
         </div>
       </div>
 
-      <div className="lg:col-span-7">
+      <div className="lg:col-span-7 min-w-0">
         <AgentOutputDisplay
           title="Campaign Strategy & Copy Deliverables"
-          content={output}
-          loading={loading}
+          content={runner.output}
+          loading={runner.loading}
+          error={runner.error}
+          onDismissError={runner.clearError}
+          onRetry={(retryPrompt) => handleExecute(retryPrompt)}
+          onStop={runner.stop}
           placeholder="Configure product details to generate multi-channel assets including social posts, email sequences, and ad headlines."
         />
       </div>
@@ -428,23 +436,21 @@ function EmailAgentView() {
   const [selectedTone, setSelectedTone] = useState("Executive & Concise");
   const [emailBody, setEmailBody] = useState("");
   const [recipientContext, setRecipientContext] = useState("Potential Enterprise Client");
-  const [output, setOutput] = useState("");
-  const [loading, setLoading] = useState(false);
-  const { runAgent } = useAgentRunner();
+  const runner = useAgentRunner();
 
-  const handleExecute = async () => {
-    let prompt = "";
-    if (task === "tone") {
-      prompt = `Requested tone: ${selectedTone}\nRecipient context: ${recipientContext}\n\nEmail Draft:\n${emailBody}`;
-    } else if (task === "reply") {
-      prompt = `Draft 3 quick reply options (short, medium, detailed) for this incoming message:\n\n${emailBody}`;
-    } else {
-      prompt = `Generate a high-converting 3-stage automated follow-up sequence (Day 3, Day 7, Day 14) for:\n\nContext / Initial Pitch:\n${emailBody}`;
+  const handleExecute = async (overridePrompt?: string) => {
+    let prompt = overridePrompt ?? "";
+    if (!overridePrompt) {
+      if (task === "tone") {
+        prompt = `Requested tone: ${selectedTone}\nRecipient context: ${recipientContext}\n\nEmail Draft:\n${emailBody}`;
+      } else if (task === "reply") {
+        prompt = `Draft 3 quick reply options (short, medium, detailed) for this incoming message:\n\n${emailBody}`;
+      } else {
+        prompt = `Generate a high-converting 3-stage automated follow-up sequence (Day 3, Day 7, Day 14) for:\n\nContext / Initial Pitch:\n${emailBody}`;
+      }
     }
 
-    setLoading(true);
-    await runAgent("email", task, prompt, (chunk) => setOutput(chunk));
-    setLoading(false);
+    await runner.runAgent("email", task, prompt);
   };
 
   return (
@@ -512,21 +518,25 @@ function EmailAgentView() {
 
           <Button
             type="button"
-            onClick={handleExecute}
-            disabled={loading || !emailBody.trim()}
+            onClick={() => handleExecute()}
+            disabled={runner.loading || !emailBody.trim()}
             className="w-full bg-[var(--accent)] text-white hover:opacity-90 shadow-sm gap-2"
           >
-            {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Mail className="h-4 w-4" />}
-            {loading ? "Generating Email..." : `Generate ${task === "tone" ? "Polished Email" : task === "reply" ? "3 Reply Options" : "Follow-up Cadence"}`}
+            {runner.loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Mail className="h-4 w-4" />}
+            {runner.loading ? "Generating Email..." : `Generate ${task === "tone" ? "Polished Email" : task === "reply" ? "3 Reply Options" : "Follow-up Cadence"}`}
           </Button>
         </div>
       </div>
 
-      <div className="lg:col-span-7">
+      <div className="lg:col-span-7 min-w-0">
         <AgentOutputDisplay
           title="Email Draft & Deliverables"
-          content={output}
-          loading={loading}
+          content={runner.output}
+          loading={runner.loading}
+          error={runner.error}
+          onDismissError={runner.clearError}
+          onRetry={(retryPrompt) => handleExecute(retryPrompt)}
+          onStop={runner.stop}
           placeholder="Paste draft notes or an email to produce formatted, ready-to-send messages with subject lines."
         />
       </div>
@@ -535,17 +545,25 @@ function EmailAgentView() {
 }
 
 /* ========================================================================= */
-/* SHARED OUTPUT DISPLAY & RUNNER                                            */
+/* SHARED OUTPUT DISPLAY & STREAMING RUNNER                                  */
 /* ========================================================================= */
 function AgentOutputDisplay({
   title,
   content,
   loading,
+  error,
+  onDismissError,
+  onRetry,
+  onStop,
   placeholder,
 }: {
   title: string;
   content: string;
   loading: boolean;
+  error: ChatErrorBanner | null;
+  onDismissError: () => void;
+  onRetry: (prompt: string) => void;
+  onStop: () => void;
   placeholder: string;
 }) {
   const { toast } = useToast();
@@ -569,44 +587,113 @@ function AgentOutputDisplay({
   };
 
   return (
-    <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 sm:p-6 shadow-[var(--shadow)] flex flex-col min-h-[460px]">
-      <div className="flex items-center justify-between border-b border-[var(--border)] pb-3 mb-4">
-        <div className="flex items-center gap-2">
+    <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 sm:p-6 shadow-[var(--shadow)] flex flex-col min-h-[460px] min-w-0">
+      <div className="flex items-center justify-between border-b border-[var(--border)] pb-3 mb-4 gap-2">
+        <div className="flex items-center gap-2 min-w-0">
           <span className="text-[var(--accent)] font-bold">✦</span>
-          <h3 className="font-heading text-sm font-semibold text-[var(--text)]">{title}</h3>
+          <h3 className="font-heading text-sm font-semibold text-[var(--text)] truncate">{title}</h3>
         </div>
 
-        {content && (
-          <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
+          {loading && (
             <button
               type="button"
-              onClick={handleCopy}
-              className="flex items-center gap-1 text-xs text-[var(--muted)] hover:text-[var(--text)] transition-colors px-2 py-1 rounded-md hover:bg-[var(--surface2)]"
+              onClick={onStop}
+              className="flex items-center gap-1 text-xs text-red-500 hover:bg-red-500/10 transition-colors px-2 py-1 rounded-md cursor-pointer"
             >
-              {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
-              <span>{copied ? "Copied" : "Copy"}</span>
+              <Square className="h-3 w-3 fill-current" />
+              <span>Stop</span>
             </button>
-            <button
-              type="button"
-              onClick={handleSendToChat}
-              className="flex items-center gap-1 text-xs text-[var(--accent)] hover:underline px-2 py-1"
-            >
-              <MessageSquare className="h-3.5 w-3.5" />
-              <span>Open in Chat</span>
-            </button>
-          </div>
-        )}
+          )}
+          {content && (
+            <>
+              <button
+                type="button"
+                onClick={handleCopy}
+                className="flex items-center gap-1 text-xs text-[var(--muted)] hover:text-[var(--text)] transition-colors px-2 py-1 rounded-md hover:bg-[var(--surface2)] cursor-pointer"
+              >
+                {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+                <span>{copied ? "Copied" : "Copy"}</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleSendToChat}
+                className="flex items-center gap-1 text-xs text-[var(--accent)] hover:underline px-2 py-1 cursor-pointer"
+              >
+                <MessageSquare className="h-3.5 w-3.5" />
+                <span>Open in Chat</span>
+              </button>
+            </>
+          )}
+        </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto">
+      {error && (
+        <div
+          role="alert"
+          className="mb-4 rounded-xl border border-red-500/30 bg-red-500/5 p-3.5 text-sm text-[var(--text)]"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-500" />
+            <div className="min-w-0 flex-1 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <p className="font-heading text-xs sm:text-sm font-semibold text-[var(--text)]">
+                  {error.title}
+                </p>
+                <button
+                  type="button"
+                  onClick={onDismissError}
+                  aria-label="Dismiss error"
+                  className="rounded p-1 text-[var(--muted)] hover:bg-[var(--surface2)] hover:text-[var(--text)] transition-colors cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <p className="text-xs leading-relaxed text-[var(--muted)]">
+                {error.message}
+              </p>
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                {error.actionLabel && error.actionPath && (
+                  <Button
+                    asChild
+                    size="sm"
+                    variant="outline"
+                    className="h-7 px-3 text-xs border-[var(--border)] bg-[var(--surface)]"
+                  >
+                    <Link to={error.actionPath}>{error.actionLabel}</Link>
+                  </Button>
+                )}
+                {error.retryText && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      const retryPrompt = error.retryText;
+                      onDismissError();
+                      if (retryPrompt) onRetry(retryPrompt);
+                    }}
+                    className="h-7 gap-1.5 px-3 text-xs border-[var(--border)] bg-[var(--surface)]"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    Retry
+                  </Button>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <div className="flex-1 overflow-y-auto min-w-0">
         {loading && !content ? (
           <div className="flex flex-col items-center justify-center h-64 text-[var(--muted)] gap-3">
             <Loader2 className="h-7 w-7 animate-spin text-[var(--accent)]" />
             <span className="text-xs">Agent synthesizing specialized solution…</span>
           </div>
         ) : content ? (
-          <div className="prose prose-sm dark:prose-invert max-w-none text-sm text-[var(--text)] leading-relaxed space-y-3">
-            <ReactMarkdown>{content}</ReactMarkdown>
+          <div className="text-sm text-[var(--text)] leading-relaxed space-y-3 min-w-0">
+            <StreamingMarkdown content={content} isStreaming={loading} />
           </div>
         ) : (
           <div className="flex flex-col items-center justify-center h-64 text-center px-6 text-[var(--muted)]">
@@ -621,72 +708,109 @@ function AgentOutputDisplay({
   );
 }
 
-// Hook that runs edge function with resilient intelligent fallback
+// Streaming agent runner using requestAnimationFrame buffer and explicit error handling (zero silent mock fallback)
 function useAgentRunner() {
   const { toast } = useToast();
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<ChatErrorBanner | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
-  const runAgent = async (
-    agent: AgentType,
-    task: string,
-    prompt: string,
-    onChunk: (chunk: string) => void,
-  ) => {
-    try {
-      const { data: { session } } = await supabase.auth.getSession();
-      const resp = await fetch(AGENT_URL, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${session?.access_token ?? ""}`,
-          apikey: import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY,
-        },
-        body: JSON.stringify({ agent, task, prompt }),
-      });
+  const smoothed = useSmoothedStream({ frameIntervalMs: 15 });
 
-      if (resp.ok) {
-        const text = await resp.text();
-        onChunk(text);
-        return;
-      }
-    } catch {
-      // Continue to client generation fallback
-    }
-
-    // High fidelity domain-specific fallback generator
-    const generateLocalFallback = (agentType: AgentType, taskType: string): string => {
-      if (agentType === "career") {
-        if (taskType === "resume") {
-          return `## 🎯 Executive Resume Breakdown & Audit\n\n### 1. Executive Summary\nStrong foundational experience with high-impact accomplishments. The profile demonstrates clear technical leadership, but can significantly amplify quantifiable business metrics (e.g., latency reductions, revenue influenced, team efficiency).\n\n### 2. Key Strengths\n- **Deep Technical Competence**: Clear architectural command of modern distributed systems.\n- **Execution Velocity**: Proven record of delivering critical features under tight constraints.\n\n### 3. Critical Gaps & Areas to Improve\n- Bullet points currently emphasize *responsibilities* rather than *business impact*.\n- Limited visibility into cross-functional stakeholder leadership.\n\n### 4. Rewritten High-Impact Bullets (Before vs. After)\n- **Before**: "Worked on improving database performance and API queries."\n- **After**: *"Architected database query caching strategy using Redis and read-replicas, slashing p99 latency by 58% and supporting 4x peak transaction load."*\n- **Before**: "Managed migration of microservices to Kubernetes."\n- **After**: *"Spearheaded cloud migration of 14 mission-critical microservices to Kubernetes, reducing infrastructure overhead by $140,000/year and achieving 99.99% uptime."*`;
-        }
-        if (taskType === "interview") {
-          return `## 🎙️ Interactive Interview Simulator\n\n### Question 1: System Design & Scalability\n**Question**: *"Walk me through how you would design a globally distributed real-time chat and notification service handling 100M daily active users."*\n- **What Strong Candidates Cover**: WebSocket connection pooling, pub/sub via Redis or Kafka, read/write segregation, and offline push notification fallbacks.\n- **Sample STAR Architecture Response**: *"In my previous role, we decoupled incoming socket connections using stateless gateway nodes backed by Kafka event streams, isolating user presence from persistence layers..."*\n\n### Question 2: Technical Disagreement & Influence\n**Question**: *"Tell me about a time you strongly disagreed with a senior stakeholder on an architectural trade-off."*\n- **What Evaluators Look For**: Data-driven consensus building, objective benchmarking rather than dogma, and commitment to the team once a decision was made.`;
-        }
-        return `## 📈 90-Day Career Acceleration Roadmap\n\n### Days 1–30: Positioning & Domain Authority\n- Audit public presence and technical GitHub / portfolio artifacts.\n- Align resume narrative to solve the #1 burning problem facing your target tier companies.\n\n### Days 31–60: Strategic Project Proofs & High-Value Networking\n- Ship 1 end-to-end reference implementation highlighting modern AI/distributed systems.\n- Connect with 15 peer staff engineers and engineering directors with thoughtful commentary on their open problems.\n\n### Days 61–90: Interview Execution & Offer Negotiation\n- Run 5 timed mock technical loops.\n- Negotiate from a position of competing options and quantifiable leverage.`;
-      }
-
-      if (agentType === "research") {
-        return `## 🔬 Deep Research Synthesis & Brief\n\n### Executive Summary\nThe provided research material points to a foundational transition towards hybrid retrieval architectures combining dense vector similarity with sparse BM25 full-text rankers.\n\n### Key Thematic Clusters\n1. **Vector Precision vs. Exact Match**: Dense embeddings excel at semantic concept clustering, but stumble on specialized technical identifiers (part numbers, IDs).\n2. **Hybrid Reranking**: Combining vector distance with reciprocal rank fusion (RRF) yields 28–42% higher answer relevance.\n\n### Open Contradictions & Risk Points\n- *Latency Trade-off*: Generating 1536-dim embeddings per query adds 60–120ms to the critical request path unless cached.\n- *Token Budgets*: Naive context injection risks overflowing attention windows without intelligent chunk pruning.\n\n### Recommended Actions\n- Implement semantic chunking at paragraph boundaries rather than arbitrary character lengths.\n- Pre-filter chunks based on user metadata tags before calculating cosine similarities.`;
-      }
-
-      if (agentType === "marketing") {
-        return `## 🚀 Multi-Channel Go-To-Market Package\n\n### 1. Core Narrative & Hook\n*"Stop switching between separate AI tools. Austech AI unifies Qwen deep reasoning, Gemini multimodal speed, long-term memory, and autonomous agents in one seamless workspace."*\n\n### 2. Multi-Channel Distribution Plan\n- **LinkedIn (Thought Leadership)**: Breakdown of how staff engineers use dual-model verification to eliminate hallucinations.\n- **X / Twitter (Product Teardown)**: 4-tweet visual thread demonstrating the interactive interview simulator and vector citation panel.\n- **Developer Newsletter**: Deep dive into the architecture: Supabase pgvector, edge function streaming, and token management.\n\n### 3. High-Converting Copy Angles\n- **Angle 1 (Pain-Point)**: *"Tired of chatbots that forget your project context after 3 messages? Try persistent vector memory."*\n- **Angle 2 (Outcome-Driven)**: *"From raw brief to full multi-channel launch campaign in 90 seconds."*\n- **Angle 3 (Social Proof)**: *"Engineers at top tech startups are accelerating their workflow with Austech AI."*`;
-      }
-
-      return `## ✉️ Executive Email Suite\n\n### Subject: Quick follow-up regarding your architecture roadmap\n\nHi Sarah,\n\nFollowing up on our discussion yesterday about scaling your multi-model AI infrastructure.\n\nI reviewed your current bottleneck around context retrieval latency. By pairing Qwen's reasoning models with local vector grounding, teams typically compress response times by over 45% while keeping private data within strict tenant boundaries.\n\nDo you have 10 minutes Thursday at 2 PM PT to look at a live prototype?\n\nBest,\nAugustine\nAustech AI Team`;
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
     };
+  }, []);
 
-    const simulated = generateLocalFallback(agent, task);
-    let i = 0;
-    const interval = setInterval(() => {
-      i += Math.max(3, Math.floor(simulated.length / 30));
-      if (i >= simulated.length) {
-        clearInterval(interval);
-        onChunk(simulated);
-      } else {
-        onChunk(simulated.slice(0, i));
+  const stop = useCallback(() => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    smoothed.abort();
+    setLoading(false);
+  }, [smoothed]);
+
+  const clearError = useCallback(() => setError(null), []);
+
+  const runAgent = useCallback(
+    async (agent: AgentType, task: string, prompt: string) => {
+      abortControllerRef.current?.abort();
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      setError(null);
+      setLoading(true);
+      smoothed.start();
+
+      try {
+        const {
+          data: { session },
+        } = await supabase.auth.getSession();
+
+        const resp = await fetch(AGENT_URL, {
+          method: "POST",
+          headers: getFunctionHeaders(session?.access_token),
+          body: JSON.stringify(buildAgentRequestPayload(agent, task, prompt)),
+          signal: controller.signal,
+        });
+
+        if (!resp.ok) {
+          const errBody = await resp.text().catch(() => "");
+          const parsed = parseChatErrorResponse(resp.status, errBody, prompt);
+          smoothed.abort();
+          setError(parsed);
+          toast({
+            title: parsed.title,
+            description: parsed.message,
+            variant: "destructive",
+          });
+          return;
+        }
+
+        const reader = resp.body?.getReader();
+        if (!reader) {
+          throw new Error("Agent response stream is unavailable.");
+        }
+
+        await consumePlainTextStream(reader, (chunk) => smoothed.pushChunk(chunk));
+        const finalOutput = smoothed.finish();
+
+        if (!finalOutput && !controller.signal.aborted) {
+          setError({
+            title: "Agent Returned Empty Response",
+            message: "The agent stream closed without output. Please retry.",
+            retryText: prompt,
+          });
+        }
+      } catch (err: unknown) {
+        smoothed.abort();
+        if (err instanceof Error && err.name === "AbortError") {
+          return;
+        }
+        const hadPartial = smoothed.getFullText().length > 0;
+        const banner = classifyStreamNetworkError(err, hadPartial, prompt);
+        setError(banner);
+        toast({
+          title: banner.title,
+          description: banner.message,
+          variant: "destructive",
+        });
+      } finally {
+        setLoading(false);
+        if (abortControllerRef.current === controller) {
+          abortControllerRef.current = null;
+        }
       }
-    }, 20);
-  };
+    },
+    [smoothed, toast]
+  );
 
-  return { runAgent };
+  return {
+    output: smoothed.streamedText,
+    loading,
+    error,
+    clearError,
+    stop,
+    runAgent,
+  };
 }

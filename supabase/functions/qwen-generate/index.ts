@@ -15,8 +15,25 @@ function jsonRes(body: Record<string, unknown>, status = 200) {
   });
 }
 
-async function getUserApiKey(supabase: any, provider: string): Promise<string | null> {
-  const { data } = await supabase
+async function getUserApiKey(
+  supabaseUrl: string,
+  userClient: ReturnType<typeof createClient>,
+  userId: string,
+  provider: string,
+): Promise<string | null> {
+  const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+  if (serviceKey) {
+    const adminClient = createClient(supabaseUrl, serviceKey);
+    const { data: decryptedKey, error: rpcErr } = await adminClient.rpc(
+      "get_decrypted_user_api_key",
+      { p_user_id: userId, p_provider: provider },
+    );
+    if (!rpcErr) {
+      return typeof decryptedKey === "string" && decryptedKey.length > 0 ? decryptedKey : null;
+    }
+  }
+
+  const { data } = await userClient
     .from("user_api_keys")
     .select("api_key")
     .eq("provider", provider)
@@ -116,8 +133,8 @@ Deno.serve(async (req: Request) => {
     const { data: userData, error: userErr } = await supabase.auth.getUser();
     if (userErr || !userData.user) return jsonRes({ error: "Not authenticated" }, 401);
 
-    // Get user's Dashscope key
-    const apiKey = await getUserApiKey(supabase, "dashscope");
+    // Get user's Dashscope key (decrypted server-side from pgcrypto ciphertext)
+    const apiKey = await getUserApiKey(SUPABASE_URL, supabase, userData.user.id, "dashscope");
     if (!apiKey) {
       return jsonRes({ error: "Dashscope API key not configured. Go to Settings to add it." }, 400);
     }
