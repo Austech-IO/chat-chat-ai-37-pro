@@ -25,18 +25,19 @@ function chunkText(text: string): string[] {
   return chunks;
 }
 
+const TEXT_EXTENSIONS = [
+  ".txt", ".md", ".markdown", ".json", ".csv", ".tsv",
+  ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts",
+  ".py", ".html", ".htm", ".css", ".scss", ".sass", ".less",
+  ".sql", ".sh", ".bash", ".zsh", ".yaml", ".yml", ".xml",
+  ".toml", ".ini", ".cfg", ".conf", ".log", ".go", ".rs",
+  ".java", ".c", ".cpp", ".h", ".hpp", ".php", ".rb",
+  ".swift", ".kt", ".vue", ".svelte", ".astro", ".graphql",
+  ".gql", ".prisma", ".env.example",
+];
+
 async function extractText(bytes: Uint8Array, mime: string, name: string): Promise<string> {
   const lower = name.toLowerCase();
-  // Plain text family
-  if (
-    mime?.startsWith("text/") ||
-    lower.endsWith(".txt") ||
-    lower.endsWith(".md") ||
-    lower.endsWith(".json") ||
-    lower.endsWith(".csv")
-  ) {
-    return new TextDecoder("utf-8").decode(bytes);
-  }
   // PDF
   if (mime === "application/pdf" || lower.endsWith(".pdf")) {
     try {
@@ -47,6 +48,14 @@ async function extractText(bytes: Uint8Array, mime: string, name: string): Promi
     } catch (e) {
       throw new Error(`PDF parsing failed: ${e instanceof Error ? e.message : String(e)}`);
     }
+  }
+  // Plain text & source code family
+  if (
+    mime?.startsWith("text/") ||
+    mime === "application/json" ||
+    TEXT_EXTENSIONS.some((ext) => lower.endsWith(ext))
+  ) {
+    return new TextDecoder("utf-8").decode(bytes);
   }
   throw new Error(`Unsupported file type: ${mime || lower}`);
 }

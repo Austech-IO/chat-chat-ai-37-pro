@@ -8,6 +8,7 @@ import { Switch } from "@/components/ui/switch";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
 import { toast } from "sonner";
+import { OllamaDiagnostics } from "@/components/OllamaDiagnostics";
 
 type Provider = {
   id: "dashscope" | "openrouter";
@@ -53,6 +54,8 @@ export default function SettingsPage() {
         <h2 className="font-heading text-sm font-semibold text-[var(--text)]">Provider API Credentials</h2>
         {PROVIDERS.map((p) => <ProviderKeyCard key={p.id} provider={p} />)}
       </div>
+
+      <OllamaDiagnostics />
 
       <CustomModelCard />
     </div>

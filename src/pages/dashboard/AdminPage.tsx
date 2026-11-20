@@ -9,7 +9,7 @@ import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useAuth, type AppRole } from "@/hooks/useAuth";
-import { supabase } from "@/integrations/supabase/client";
+import { supabase, getFunctionUrl, getFunctionHeaders } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
 import { Link } from "react-router-dom";
 
@@ -83,13 +83,9 @@ export default function AdminPage() {
     setLoading(true);
     try {
       const { data: { session } } = await supabase.auth.getSession();
-      const resp = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/admin`, {
+      const resp = await fetch(getFunctionUrl("admin"), {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${session?.access_token ?? ""}`,
-          apikey: import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY,
-        },
+        headers: getFunctionHeaders(session?.access_token),
         body: JSON.stringify({ action: "list_users" }),
       });
 

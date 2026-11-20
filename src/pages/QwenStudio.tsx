@@ -9,10 +9,10 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Badge } from "@/components/ui/badge";
-import { supabase } from "@/integrations/supabase/client";
+import { supabase, getFunctionUrl, getFunctionHeaders } from "@/integrations/supabase/client";
 import { toast } from "sonner";
 
-const QWEN_URL = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/qwen-generate`;
+const QWEN_URL = getFunctionUrl("qwen-generate");
 
 const TEXT_MODELS = [
   { id: "qwen-max", label: "Qwen Max (best reasoning)" },
@@ -76,11 +76,7 @@ function TextGenerator() {
       const { data: { session } } = await supabase.auth.getSession();
       const resp = await fetch(QWEN_URL, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${session?.access_token ?? ""}`,
-          apikey: import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY,
-        },
+        headers: getFunctionHeaders(session?.access_token),
         body: JSON.stringify({
           type: "text",
           prompt: prompt.trim(),
@@ -187,11 +183,7 @@ function QwenImageGenerator() {
       const { data: { session } } = await supabase.auth.getSession();
       const resp = await fetch(QWEN_URL, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${session?.access_token ?? ""}`,
-          apikey: import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY,
-        },
+        headers: getFunctionHeaders(session?.access_token),
         body: JSON.stringify({
           type: "image",
           prompt: prompt.trim(),

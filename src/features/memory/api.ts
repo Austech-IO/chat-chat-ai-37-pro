@@ -1,7 +1,7 @@
-import { supabase } from "@/integrations/supabase/client";
+import { supabase, getFunctionUrl, getFunctionHeaders } from "@/integrations/supabase/client";
 import type { MemoryEntry, MemoryType } from "./types";
 
-const EMBED_URL = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/embed`;
+const EMBED_URL = getFunctionUrl("embed");
 
 async function getEmbedding(text: string): Promise<number[] | null> {
   try {
@@ -9,11 +9,7 @@ async function getEmbedding(text: string): Promise<number[] | null> {
     if (!session) return null;
     const resp = await fetch(EMBED_URL, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${session.access_token}`,
-        apikey: import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY,
-      },
+      headers: getFunctionHeaders(session.access_token),
       body: JSON.stringify({ text }),
     });
     if (!resp.ok) return null;

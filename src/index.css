@@ -15,7 +15,7 @@
     --accent-ink: #ffffff;
     --shadow: 0 10px 30px rgba(20, 20, 20, 0.06);
 
-    /* HSL compatibility for shadcn components */
+    /* HSL compatibility for shadcn components (distinct --ui-* names avoid colliding with hex/rgba vars above) */
     --background: 40 14% 98%;
     --foreground: 0 0% 9.4%;
     --card: 0 0% 100%;
@@ -26,13 +26,13 @@
     --primary-foreground: 0 0% 100%;
     --secondary: 45 12% 94%;
     --secondary-foreground: 0 0% 9.4%;
-    --muted: 0 0% 45%;
+    --ui-muted: 45 12% 94%;
     --muted-foreground: 0 0% 45%;
-    --accent: 229 33% 46%;
+    --ui-accent: 229 33% 46%;
     --accent-foreground: 0 0% 100%;
     --destructive: 0 84.2% 60.2%;
     --destructive-foreground: 0 0% 100%;
-    --border: 0 0% 91%;
+    --ui-border: 0 0% 91%;
     --input: 0 0% 91%;
     --ring: 229 33% 46%;
     --radius: 0.65rem;
@@ -55,6 +55,7 @@
     --text: #F5F5F5;
     --muted: #999999;
     --border: rgba(255, 255, 255, 0.08);
+    --accent: #5D6DB5;
     --shadow: 0 10px 30px rgba(0, 0, 0, 0.4);
 
     --background: 240 5% 4.5%;
@@ -67,13 +68,13 @@
     --primary-foreground: 0 0% 100%;
     --secondary: 240 4% 9.5%;
     --secondary-foreground: 0 0% 96%;
-    --muted: 0 0% 60%;
+    --ui-muted: 240 4% 15%;
     --muted-foreground: 0 0% 60%;
-    --accent: 229 33% 52%;
+    --ui-accent: 229 33% 52%;
     --accent-foreground: 0 0% 100%;
     --destructive: 0 62.8% 30.6%;
     --destructive-foreground: 0 0% 98%;
-    --border: 240 4% 15%;
+    --ui-border: 240 4% 15%;
     --input: 240 4% 15%;
     --ring: 229 33% 52%;
 
@@ -95,6 +96,7 @@
       --text: #F5F5F5;
       --muted: #999999;
       --border: rgba(255, 255, 255, 0.08);
+      --accent: #5D6DB5;
       --shadow: 0 10px 30px rgba(0, 0, 0, 0.4);
 
       --background: 240 5% 4.5%;
@@ -107,12 +109,19 @@
       --primary-foreground: 0 0% 100%;
       --secondary: 240 4% 9.5%;
       --secondary-foreground: 0 0% 96%;
+      --ui-muted: 240 4% 15%;
       --muted-foreground: 0 0% 60%;
-      --border: 240 4% 15%;
+      --ui-accent: 229 33% 52%;
+      --accent-foreground: 0 0% 100%;
+      --ui-border: 240 4% 15%;
       --input: 240 4% 15%;
+      --ring: 229 33% 52%;
       --sidebar-background: 240 4% 9.5%;
       --sidebar-foreground: 0 0% 96%;
+      --sidebar-accent: 240 6% 7%;
+      --sidebar-accent-foreground: 0 0% 96%;
       --sidebar-border: 240 4% 15%;
+      --sidebar-ring: 229 33% 52%;
     }
   }
 

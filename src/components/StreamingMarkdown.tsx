@@ -270,7 +270,7 @@ export const StreamingMarkdown = React.memo(function StreamingMarkdown({
   isStreaming = false,
 }: StreamingMarkdownProps) {
   const safeContent = useMemo(
-    () => normalizeIncompleteMarkdown(content, isStreaming),
+    () => normalizeIncompleteMarkdown(typeof content === "string" ? content : String(content ?? ""), isStreaming),
     [content, isStreaming]
   );
 

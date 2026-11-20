@@ -6,9 +6,10 @@ export function normalizeIncompleteMarkdown(
   content: string,
   isStreaming: boolean
 ): string {
-  if (!isStreaming || !content) return content;
+  const safeInput = typeof content === "string" ? content : String(content ?? "");
+  if (!isStreaming || !safeInput) return safeInput;
 
-  let result = content;
+  let result = safeInput;
 
   // 1. Track fenced code blocks line-by-line (``` or ~~~)
   const lines = result.split("\n");

@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import {
-  Upload, Trash2, Loader2, CheckCircle2, AlertCircle, FileText, BookOpen,
+  Upload, FolderUp, Trash2, Loader2, CheckCircle2, AlertCircle, FileText, BookOpen,
   Sparkles, Layers, Cpu, Eye, ExternalLink, FileArchive, Terminal,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -12,8 +12,13 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useDocuments, type DocumentRow } from "@/hooks/useDocuments";
 import { useToast } from "@/hooks/use-toast";
 import { LocalRagManager } from "@/components/LocalRagManager";
-import JSZip from "jszip";
-import { isAllowedFile } from "@/lib/localRag";
+import {
+  KNOWLEDGE_INPUT_ACCEPT,
+  collectFilesFromDataTransfer,
+  collectFilesFromFileList,
+  prepareKnowledgeUploads,
+  type CollectedFile,
+} from "@/lib/uploadTraversal";
 import { useNavigate } from "react-router-dom";
 
 function formatSize(bytes: number | null) {
@@ -24,60 +29,104 @@ function formatSize(bytes: number | null) {
 }
 
 export default function KnowledgePage() {
-  const { documents, upload, remove, loading } = useDocuments();
+  const { documents, isSignedIn, upload, remove, refresh, loading } = useDocuments();
   const { toast } = useToast();
   const navigate = useNavigate();
   const inputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const [drag, setDrag] = useState(false);
   const [inspectDoc, setInspectDoc] = useState<DocumentRow | null>(null);
 
-  const handleFiles = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
+  const resetInputs = () => {
+    if (inputRef.current) inputRef.current.value = "";
+    if (folderInputRef.current) folderInputRef.current.value = "";
+  };
+
+  const processCollectedFiles = async (collected: CollectedFile[]) => {
+    if (collected.length === 0) return;
+
+    if (!isSignedIn) {
+      toast({
+        title: "Sign in required",
+        description: "Please sign in to upload documents or folders to Cloud Knowledge Base.",
+        variant: "destructive",
+      });
+      resetInputs();
+      return;
+    }
+
     setBusy(true);
-    for (const file of Array.from(files)) {
-      try {
-        const isZip =
-          file.name.toLowerCase().endsWith(".zip") ||
-          file.type === "application/zip" ||
-          file.type === "application/x-zip-compressed";
+    try {
+      const { filesToUpload, skippedEmpty, skippedIgnored, unsupportedFiles, zipArchivesExpanded } =
+        await prepareKnowledgeUploads(collected);
 
-        if (isZip) {
-          toast({ title: "Extracting Zip Archive", description: `Unpacking ${file.name}...` });
-          const zip = await JSZip.loadAsync(await file.arrayBuffer());
-          const entries = Object.values(zip.files).filter(
-            (entry) => !entry.dir && isAllowedFile(entry.name)
-          );
+      if (filesToUpload.length === 0) {
+        const reason =
+          unsupportedFiles.length > 0
+            ? `Unsupported format: ${unsupportedFiles.join(", ")}`
+            : skippedEmpty > 0
+            ? "Selected files are empty."
+            : skippedIgnored > 0
+            ? "Only ignored artifacts or unsupported binaries were found."
+            : "No readable files found.";
+        toast({
+          title: "Nothing to upload",
+          description: reason,
+          variant: "destructive",
+        });
+        return;
+      }
 
-          let added = 0;
-          for (const entry of entries) {
-            const content = await entry.async("string");
-            if (content.trim().length > 15) {
-              const safeName = entry.name.replace(/[/\\?%*:|"<>]/g, "_");
-              const subBlob = new Blob([content], { type: "text/plain" });
-              const subFile = new File([subBlob], safeName, { type: "text/plain" });
-              await upload(subFile);
-              added++;
-            }
-          }
-          toast({ title: "Zip Processed", description: `Extracted & queued ${added} files from ${file.name}.` });
-        } else {
-          await upload(file);
-          toast({ title: "Uploaded & Queued", description: `${file.name} is being chunked into 1536-dim vector embeddings.` });
+      let added = 0;
+      const failures: string[] = [];
+
+      for (const item of filesToUpload) {
+        try {
+          await upload(item.file, { relativePath: item.relativePath, skipRefresh: true });
+          added++;
+        } catch (e) {
+          failures.push(e instanceof Error ? e.message : "Upload failed");
         }
-      } catch (e) {
+      }
+
+      await refresh();
+
+      if (added > 0) {
+        const suffix = failures.length > 0 ? ` (${failures.length} failed)` : "";
+        toast({
+          title: zipArchivesExpanded > 0 ? "Archive & Files Queued" : "Uploaded & Queued",
+          description: `Queued ${added} file${added === 1 ? "" : "s"} for 1536-dim vector embeddings${suffix}.`,
+        });
+      } else {
         toast({
           title: "Upload failed",
-          description: e instanceof Error ? e.message : "Unknown error",
+          description: failures[0] || "Could not upload selected files.",
           variant: "destructive",
         });
       }
+    } catch (e) {
+      toast({
+        title: "Upload failed",
+        description: e instanceof Error ? e.message : "Unknown error",
+        variant: "destructive",
+      });
+    } finally {
+      setBusy(false);
+      resetInputs();
     }
-    setBusy(false);
-    if (inputRef.current) inputRef.current.value = "";
   };
 
   const handleLoadSampleKnowledge = async () => {
+    if (!isSignedIn) {
+      toast({
+        title: "Sign in required",
+        description: "Please sign in to seed documents into the Cloud Knowledge Base.",
+        variant: "destructive",
+      });
+      return;
+    }
+
     const sampleText = `# Austech AI / Qwen-Gemini Hybrid Architecture
 
 ## 1. Overview
@@ -98,8 +147,12 @@ Every response synthesized against this document references chunks using strict 
     try {
       await upload(file);
       toast({ title: "Sample Document Seeded", description: "austech_architecture_reference.md added with pgvector embeddings." });
-    } catch {
-      toast({ title: "Sample loaded", description: "Knowledge base initialized." });
+    } catch (e) {
+      toast({
+        title: "Failed to seed sample document",
+        description: e instanceof Error ? e.message : "Unknown error",
+        variant: "destructive",
+      });
     } finally {
       setBusy(false);
     }
@@ -138,7 +191,7 @@ Every response synthesized against this document references chunks using strict 
         <TabsList className="bg-[var(--surface2)] border border-[var(--border)] p-1 rounded-xl">
           <TabsTrigger value="local" className="text-xs gap-1.5 data-[state=active]:bg-[var(--surface)] data-[state=active]:text-[var(--text)]">
             <FileArchive className="h-3.5 w-3.5 text-[var(--accent)]" />
-            Local Codebase RAG (Ollama & Zip)
+            MCP Working Sparks (Gemini & Zip)
           </TabsTrigger>
           <TabsTrigger value="cloud" className="text-xs gap-1.5 data-[state=active]:bg-[var(--surface)] data-[state=active]:text-[var(--text)]">
             <Cpu className="h-3.5 w-3.5 text-emerald-500" />
@@ -178,7 +231,13 @@ Every response synthesized against this document references chunks using strict 
       <div
         onDragOver={(e) => { e.preventDefault(); setDrag(true); }}
         onDragLeave={() => setDrag(false)}
-        onDrop={(e) => { e.preventDefault(); setDrag(false); handleFiles(e.dataTransfer.files); }}
+        onDrop={async (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          setDrag(false);
+          const collected = await collectFilesFromDataTransfer(e.dataTransfer);
+          await processCollectedFiles(collected);
+        }}
         onClick={() => inputRef.current?.click()}
         className={`border-2 border-dashed rounded-2xl p-8 text-center cursor-pointer transition-all duration-150 ${
           drag
@@ -190,19 +249,58 @@ Every response synthesized against this document references chunks using strict 
           ref={inputRef}
           type="file"
           multiple
-          accept=".txt,.md,.json,.csv,.pdf,.docx"
+          accept={KNOWLEDGE_INPUT_ACCEPT}
           className="hidden"
-          onChange={(e) => handleFiles(e.target.files)}
+          onChange={(e) => void processCollectedFiles(collectFilesFromFileList(e.target.files))}
+        />
+        <input
+          ref={folderInputRef}
+          type="file"
+          multiple
+          webkitdirectory=""
+          directory=""
+          className="hidden"
+          onChange={(e) => void processCollectedFiles(collectFilesFromFileList(e.target.files))}
         />
         <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-[var(--surface2)] text-[var(--accent)] mb-3">
           {busy ? <Loader2 className="h-6 w-6 animate-spin" /> : <Upload className="h-6 w-6" />}
         </div>
         <h3 className="font-heading text-sm font-semibold text-[var(--text)] mb-1">
-          {busy ? "Chunking & Generating Vector Embeddings…" : "Click or drag documents to upload"}
+          {busy ? "Chunking & Generating Vector Embeddings…" : "Drag or choose documents, zips, or folders"}
         </h3>
-        <p className="text-xs text-[var(--muted)]">
-          Supported formats: PDF, Markdown, Plain Text, DOCX, JSON, CSV (up to 5MB each)
+        <p className="text-xs text-[var(--muted)] mb-4">
+          Supported: PDF, Markdown, Text, JSON, CSV, Code files, .zip archives, and folders (up to 5MB each)
         </p>
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            disabled={busy}
+            onClick={(e) => {
+              e.stopPropagation();
+              inputRef.current?.click();
+            }}
+            className="h-8 text-xs gap-1.5"
+          >
+            <Upload className="h-3.5 w-3.5" />
+            Choose Files / Zip
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={(e) => {
+              e.stopPropagation();
+              folderInputRef.current?.click();
+            }}
+            className="h-8 text-xs gap-1.5 border-[var(--border)]"
+          >
+            <FolderUp className="h-3.5 w-3.5 text-[var(--accent)]" />
+            Choose Folder
+          </Button>
+        </div>
       </div>
 
       {/* Documents List */}

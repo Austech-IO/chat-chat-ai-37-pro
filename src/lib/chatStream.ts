@@ -1,4 +1,5 @@
 import type { ChatContext } from "@/features/memory/types";
+import type { MediaAttachment, MediaStatusEvent } from "@/types/media";
 
 export interface ChatErrorBanner {
   title: string;
@@ -23,11 +24,17 @@ export function parseChatErrorResponse(
 
   try {
     const parsed = JSON.parse(rawBody) as {
-      error?: string;
+      error?: string | { message?: string; title?: string; code?: string };
       message?: string;
       limit_reached?: boolean;
     };
-    serverMessage = parsed.error || parsed.message || "";
+    if (typeof parsed.error === "string") {
+      serverMessage = parsed.error;
+    } else if (parsed.error && typeof parsed.error === "object" && parsed.error.message) {
+      serverMessage = parsed.error.message;
+    } else {
+      serverMessage = parsed.message || "";
+    }
     limitReached = Boolean(parsed.limit_reached);
   } catch {
     serverMessage = rawBody.trim();
@@ -136,13 +143,36 @@ export function classifyStreamNetworkError(
 
 export interface ConsumeSseHandlers {
   onContext?: (ctx: ChatContext) => void;
+  onMedia?: (media: MediaAttachment[]) => void;
+  onMediaStatus?: (status: MediaStatusEvent) => void;
+  onReasoning?: (delta: string) => void;
   onToken: (token: string) => void;
   onDone?: () => void;
 }
 
+function sanitizeIncomingMediaArray(raw: unknown): MediaAttachment[] {
+  const arr = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === "object" && "media" in raw && Array.isArray((raw as { media: unknown }).media)
+    ? (raw as { media: unknown[] }).media
+    : [];
+
+  return arr.filter((item): item is MediaAttachment => {
+    if (!item || typeof item !== "object") return false;
+    const candidate = item as Record<string, unknown>;
+    return (
+      (candidate.type === "image" || candidate.type === "video") &&
+      typeof candidate.url === "string" &&
+      candidate.url.trim().length > 0 &&
+      typeof candidate.title === "string" &&
+      (candidate.source === "mcp" || candidate.source === "generated" || candidate.source === "web")
+    );
+  });
+}
+
 /**
  * Reads an SSE ReadableStream cleanly across arbitrary TCP chunk boundaries,
- * emitting context events, token deltas, and explicit [DONE] completion.
+ * emitting context events, reasoning deltas, token deltas, media attachments, and explicit [DONE] completion.
  */
 export async function consumeSseStream(
   reader: ReadableStreamDefaultReader<Uint8Array>,
@@ -185,17 +215,64 @@ export async function consumeSseStream(
       return;
     }
 
+    if (currentEvent === "reasoning") {
+      try {
+        const parsed = JSON.parse(json) as { delta?: string };
+        if (parsed.delta) {
+          handlers.onReasoning?.(parsed.delta);
+        }
+      } catch {
+        // Ignore malformed reasoning metadata
+      }
+      return;
+    }
+
+    if (currentEvent === "media") {
+      try {
+        const parsedMedia = sanitizeIncomingMediaArray(JSON.parse(json));
+        handlers.onMedia?.(parsedMedia);
+      } catch {
+        // Ignore malformed media payload
+      }
+      return;
+    }
+
+    if (currentEvent === "media_status") {
+      try {
+        const parsedStatus = JSON.parse(json) as MediaStatusEvent;
+        if (parsedStatus && typeof parsedStatus.phase === "string" && typeof parsedStatus.message === "string") {
+          handlers.onMediaStatus?.(parsedStatus);
+        }
+      } catch {
+        // Ignore malformed media status payload
+      }
+      return;
+    }
+
     try {
       const parsed = JSON.parse(json) as {
         choices?: Array<{
-          delta?: { content?: string };
+          delta?: { content?: string; reasoning_content?: string };
           finish_reason?: string | null;
         }>;
+        media?: unknown[];
         error?: { message?: string };
       };
 
       if (parsed.error?.message) {
         throw new Error(parsed.error.message);
+      }
+
+      if (Array.isArray(parsed.media)) {
+        const parsedMedia = sanitizeIncomingMediaArray(parsed.media);
+        if (parsedMedia.length > 0) {
+          handlers.onMedia?.(parsedMedia);
+        }
+      }
+
+      const rDelta = parsed.choices?.[0]?.delta?.reasoning_content;
+      if (rDelta) {
+        handlers.onReasoning?.(rDelta);
       }
 
       const delta = parsed.choices?.[0]?.delta?.content;

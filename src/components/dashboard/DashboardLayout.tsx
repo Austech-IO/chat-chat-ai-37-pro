@@ -9,6 +9,8 @@ import { useAuth } from "@/hooks/useAuth";
 import { useConversations } from "@/hooks/useConversations";
 import { useAustechTheme } from "@/hooks/useAustechTheme";
 import { useToast } from "@/hooks/use-toast";
+import { useProviderModels } from "@/hooks/useProviderModels";
+import { isOllamaSelection } from "@/lib/providers";
 import ErrorBoundary from "@/components/ErrorBoundary";
 
 const WORKSPACE_NAV = [
@@ -22,17 +24,7 @@ const WORKSPACE_NAV = [
   { to: "/dashboard/admin", label: "Admin Panel", icon: ShieldCheck },
 ];
 
-const TOPBAR_MODELS = [
-  { id: "Auto", label: "✦ Auto", provider: "Smart Hybrid" },
-  { id: "ollama/qwen2.5-coder:7b", label: "Qwen 2.5 Coder (Local RAG)", provider: "Local Ollama" },
-  { id: "google/gemini-3-flash-preview", label: "Gemini 3 Flash", provider: "Google" },
-  { id: "google/gemini-2.5-pro", label: "Gemini 2.5 Pro", provider: "Google" },
-  { id: "qwen-max", label: "Qwen Max", provider: "Alibaba" },
-  { id: "qwen-plus", label: "Qwen Plus", provider: "Alibaba" },
-  { id: "anthropic/claude-sonnet", label: "Claude 3.5 Sonnet", provider: "OpenRouter" },
-  { id: "deepseek/deepseek-chat", label: "DeepSeek V3", provider: "OpenRouter" },
-  { id: "openai/gpt-5", label: "GPT-5", provider: "OpenAI" },
-];
+// Cloud/hybrid and local Ollama models are provided by useProviderModels()
 
 export default function DashboardLayout() {
   const { user, signOut, isAdmin } = useAuth();
@@ -41,6 +33,7 @@ export default function DashboardLayout() {
   const { pathname } = useLocation();
   const navigate = useNavigate();
   const { toast } = useToast();
+  const providerCatalog = useProviderModels();
 
   const [mobileOpen, setMobileOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -48,7 +41,8 @@ export default function DashboardLayout() {
   const [themeRotating, setThemeRotating] = useState(false);
   const [isScrolled, setIsScrolled] = useState(false);
   const [topbarModel, setTopbarModel] = useState(() => {
-    return localStorage.getItem("austech_active_model") || "Auto";
+    const saved = localStorage.getItem("austech_active_model");
+    return saved || "Auto";
   });
   const [modelDropdownOpen, setModelDropdownOpen] = useState(false);
 
@@ -186,10 +180,14 @@ export default function DashboardLayout() {
     : currentNav?.label || "Workspace";
 
   const activeModelObj =
-    TOPBAR_MODELS.find((m) => m.id === topbarModel) || {
+    providerCatalog.allModels.find(
+      (m) => m.id === topbarModel || m.label === topbarModel
+    ) || {
       id: topbarModel,
-      label: topbarModel,
-      provider: "Model",
+      label: topbarModel.replace(/^ollama\//i, ""),
+      provider: isOllamaSelection(topbarModel) ? "Local (Ollama)" : "Model",
+      desc: "",
+      isLocal: isOllamaSelection(topbarModel),
     };
 
   return (
@@ -258,12 +256,12 @@ export default function DashboardLayout() {
                     <span className="truncate">{item.label}</span>
                   </div>
                   {item.badge && (
-                    <span className="rounded-full bg-[var(--accent)]/10 px-1.5 py-0.2 text-[10px] font-semibold text-[var(--accent)]">
+                    <span className="rounded-full bg-[var(--accent)]/10 px-1.5 py-0.5 text-[10px] font-semibold text-[var(--accent)]">
                       {item.badge}
                     </span>
                   )}
                   {item.to === "/dashboard/admin" && isAdmin && (
-                    <span className="rounded-full bg-emerald-500/10 px-1.5 py-0.2 text-[10px] font-semibold text-emerald-500">
+                    <span className="rounded-full bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-500">
                       RBAC
                     </span>
                   )}
@@ -413,11 +411,20 @@ export default function DashboardLayout() {
               <div className="relative hidden sm:block">
                 <button
                   type="button"
-                  onClick={() => setModelDropdownOpen(!modelDropdownOpen)}
+                  onClick={() => {
+                    const nextOpen = !modelDropdownOpen;
+                    setModelDropdownOpen(nextOpen);
+                    if (nextOpen) void providerCatalog.refresh(false);
+                  }}
                   className="flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--surface2)] transition-colors"
                 >
                   <span className="text-[var(--accent)]">✦</span>
                   <span>{activeModelObj.label.replace(/^✦\s*/, "")}</span>
+                  {activeModelObj.isLocal && (
+                    <span className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.2 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+                      Local (Ollama)
+                    </span>
+                  )}
                   <ChevronDown className="h-3 w-3 text-[var(--muted)]" />
                 </button>
 
@@ -427,26 +434,54 @@ export default function DashboardLayout() {
                       className="fixed inset-0 z-40"
                       onClick={() => setModelDropdownOpen(false)}
                     />
-                    <div className="absolute left-0 top-full mt-1.5 z-50 w-64 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1.5 shadow-[var(--shadow)] animate-in fade-in zoom-in-95">
-                      <div className="px-2 py-1 text-[11px] font-semibold text-[var(--muted)] uppercase">
-                        Active Workspace Model
-                      </div>
-                      <div className="max-h-60 overflow-y-auto space-y-0.5">
-                        {TOPBAR_MODELS.map((m) => (
+                    <div className="absolute left-0 top-full mt-1.5 z-50 w-72 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1.5 shadow-[var(--shadow)] animate-in fade-in zoom-in-95">
+                      <div className="max-h-72 overflow-y-auto space-y-0.5">
+                        <div className="px-2 py-1 text-[10px] font-semibold text-[var(--muted)] uppercase tracking-wider">
+                          Hybrid & Cloud Models
+                        </div>
+                        {providerCatalog.cloudModels.map((m) => (
                           <button
                             key={m.id}
                             type="button"
                             onClick={() => handleSelectModel(m.id)}
-                            className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-left transition-colors ${
+                            className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs text-left transition-colors ${
                               topbarModel === m.id
                                 ? "bg-[var(--surface2)] font-semibold text-[var(--text)]"
                                 : "text-[var(--text)] hover:bg-[var(--surface2)]"
                             }`}
                           >
-                            <span>{m.label}</span>
-                            <span className="text-[10px] text-[var(--muted)]">{m.provider}</span>
+                            <span className="truncate">{m.label}</span>
+                            <span className="text-[10px] text-[var(--muted)] shrink-0">{m.provider}</span>
                           </button>
                         ))}
+
+                        <div className="mt-1 border-t border-[var(--border)] pt-1">
+                          <div className="flex items-center justify-between px-2 py-1">
+                            <span className="text-[10px] font-semibold text-[var(--muted)] uppercase tracking-wider">
+                              Local (Ollama)
+                            </span>
+                            <span className="text-[10px] text-[var(--muted)]">
+                              {providerCatalog.ollamaOnline ? "Online" : "Offline"}
+                            </span>
+                          </div>
+                          {providerCatalog.localModels.map((m) => (
+                            <button
+                              key={m.id}
+                              type="button"
+                              onClick={() => handleSelectModel(m.id)}
+                              className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs text-left transition-colors ${
+                                topbarModel === m.id
+                                  ? "bg-[var(--surface2)] font-semibold text-[var(--text)]"
+                                  : "text-[var(--text)] hover:bg-[var(--surface2)]"
+                              }`}
+                            >
+                              <span className="truncate">{m.label}</span>
+                              <span className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.2 text-[10px] font-medium text-emerald-600 dark:text-emerald-400 shrink-0">
+                                Local (Ollama)
+                              </span>
+                            </button>
+                          ))}
+                        </div>
                       </div>
                     </div>
                   </>

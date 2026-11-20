@@ -6,10 +6,10 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
-import { supabase } from "@/integrations/supabase/client";
+import { supabase, getFunctionUrl, getFunctionHeaders } from "@/integrations/supabase/client";
 import { toast } from "sonner";
 
-const IMAGE_URL = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/generate-image`;
+const IMAGE_URL = getFunctionUrl("generate-image");
 
 const IMAGE_PROVIDERS = [
   { id: "lovable", label: "Austech / Gemini AI" },
@@ -73,11 +73,7 @@ function ImageGenerator() {
       const { data: { session } } = await supabase.auth.getSession();
       const resp = await fetch(IMAGE_URL, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${session?.access_token ?? ""}`,
-          apikey: import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY,
-        },
+        headers: getFunctionHeaders(session?.access_token),
         body: JSON.stringify({ prompt: prompt.trim(), provider, model }),
       });
 

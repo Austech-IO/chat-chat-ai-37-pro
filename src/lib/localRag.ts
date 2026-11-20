@@ -1,4 +1,7 @@
 import JSZip from "jszip";
+import { consumeSseStream } from "@/lib/chatStream";
+import type { ChatContext } from "@/features/memory/types";
+import type { MediaAttachment, MediaStatusEvent } from "@/types/media";
 
 export interface DocumentChunk {
   id: string;
@@ -28,6 +31,9 @@ export interface LocalRagIndex {
   indexedAt: number;
   embeddingModel: string;
   llmModel: string;
+  folderTree?: string;
+  mcpSynced?: boolean;
+  rootPath?: string;
 }
 
 export interface RetrievalResult {
@@ -43,6 +49,47 @@ export interface OllamaStatus {
   hasLlmModel: boolean;
   error?: string;
 }
+
+export interface HybridBackendStatus {
+  online: boolean;
+  mcpServer: string;
+  tools: string[];
+  geminiConfigured: boolean;
+  geminiModel: string;
+  activeWorkspace: {
+    id: string;
+    sourceName: string;
+    mode: "uploaded" | "filesystem";
+    rootPath?: string;
+    folderTree: string;
+    fileCount: number;
+    chunkCount: number;
+    updatedAt: number;
+    files: IngestedFileSummary[];
+  } | null;
+  error?: string;
+}
+
+export class HybridApiError extends Error {
+  status: number;
+  rawBody: string;
+
+  constructor(status: number, rawBody: string, message: string) {
+    super(message);
+    this.name = "HybridApiError";
+    this.status = status;
+    this.rawBody = rawBody;
+  }
+}
+
+export const DEFAULT_HYBRID_CONFIG = {
+  mcpServerName: "LocalFileServer",
+  embeddingModel: "mcp-working-sparks",
+  llmModel: "gemini-4-hydrogen",
+  topK: 5,
+  chunkSize: 700,
+  chunkOverlap: 120,
+};
 
 export const DEFAULT_OLLAMA_CONFIG = {
   baseUrl: "http://localhost:11434",
@@ -99,15 +146,26 @@ const BINARY_EXTENSIONS = new Set([
 
 const ALLOWED_EXTENSIONS = new Set([
   "txt", "md", "markdown", "mdown",
+  "csv", "tsv", "log", "ini", "cfg", "conf",
   "js", "jsx", "mjs", "cjs",
   "ts", "tsx", "mts", "cts",
   "json", "jsonc", "json5",
   "pdf",
   "html", "htm", "css", "scss", "sass", "less",
+  "vue", "svelte", "astro",
   "py", "pyw", "java", "c", "cpp", "h", "hpp", "cc", "cxx",
   "rs", "go", "php", "rb", "swift", "kt", "kts", "dart",
   "sql", "sh", "bash", "zsh", "yaml", "yml", "toml", "xml",
   "graphql", "gql", "prisma", "proto", "env.example",
+]);
+
+const ALLOWED_EXTENSIONLESS_FILES = new Set([
+  "readme",
+  "license",
+  "changelog",
+  "dockerfile",
+  "makefile",
+  "procfile",
 ]);
 
 /**
@@ -116,8 +174,8 @@ const ALLOWED_EXTENSIONS = new Set([
  */
 export function chunkText(
   text: string,
-  chunkSize: number = DEFAULT_OLLAMA_CONFIG.chunkSize,
-  overlap: number = DEFAULT_OLLAMA_CONFIG.chunkOverlap
+  chunkSize: number = DEFAULT_HYBRID_CONFIG.chunkSize,
+  overlap: number = DEFAULT_HYBRID_CONFIG.chunkOverlap
 ): string[] {
   const normalized = text.replace(/\r\n/g, "\n").trim();
   if (!normalized) return [];
@@ -140,11 +198,6 @@ export function chunkText(
       break;
     }
 
-    // Try to find a natural break near endIndex
-    // 1. Paragraph boundary (\n\n)
-    // 2. Line boundary (\n)
-    // 3. Sentence boundary (. or ; or ? or !)
-    // 4. Word boundary (space)
     const searchWindow = normalized.slice(
       Math.max(startIndex + Math.floor(chunkSize * 0.7), startIndex),
       Math.min(endIndex + Math.floor(chunkSize * 0.2), normalized.length)
@@ -152,22 +205,18 @@ export function chunkText(
 
     let breakOffset = -1;
 
-    // Check for double newline
     const dblNewlineIdx = searchWindow.lastIndexOf("\n\n");
     if (dblNewlineIdx !== -1) {
       breakOffset = dblNewlineIdx + 2;
     } else {
-      // Check for single newline
       const newlineIdx = searchWindow.lastIndexOf("\n");
       if (newlineIdx !== -1) {
         breakOffset = newlineIdx + 1;
       } else {
-        // Check for sentence end
         const sentenceMatch = searchWindow.search(/([.;?!])\s+[A-Z0-9]/i);
         if (sentenceMatch !== -1) {
           breakOffset = sentenceMatch + 2;
         } else {
-          // Check for space
           const spaceIdx = searchWindow.lastIndexOf(" ");
           if (spaceIdx !== -1) {
             breakOffset = spaceIdx + 1;
@@ -186,7 +235,6 @@ export function chunkText(
       chunks.push(chunk);
     }
 
-    // Slide window forward with overlap
     startIndex = Math.max(startIndex + 1, endIndex - overlap);
   }
 
@@ -201,29 +249,28 @@ export function isAllowedFile(filePath: string): boolean {
   const segments = normalized.split("/");
   const fileName = segments[segments.length - 1];
 
-  // Allow .env.example template explicitly
   if (fileName === ".env.example") {
     return true;
   }
 
-  // Filter hidden files and dotfiles
   if (fileName.startsWith(".")) {
     return false;
   }
 
-  // Filter ignored directories
   for (const seg of segments.slice(0, -1)) {
     if (IGNORED_DIRS.includes(seg) || seg.startsWith(".")) {
       return false;
     }
   }
 
-  // Filter ignored file names
   if (IGNORED_FILES.includes(fileName)) {
     return false;
   }
 
-  // Extract extension
+  if (ALLOWED_EXTENSIONLESS_FILES.has(fileName)) {
+    return true;
+  }
+
   const extMatch = fileName.match(/\.([a-z0-9_-]+)$/i);
   if (!extMatch) {
     return false;
@@ -238,19 +285,71 @@ export function isAllowedFile(filePath: string): boolean {
 }
 
 /**
+ * Builds an ASCII directory tree from extracted file paths for MCP structure visualization.
+ */
+export function buildFolderTree(filePaths: string[], rootLabel = "workspace"): string {
+  if (filePaths.length === 0) {
+    return `${rootLabel}/\n  (empty)`;
+  }
+
+  interface TreeNode {
+    dirs: Map<string, TreeNode>;
+    files: string[];
+  }
+
+  const root: TreeNode = { dirs: new Map(), files: [] };
+
+  for (const raw of filePaths.slice(0, 400)) {
+    const clean = raw.replace(/\\/g, "/").replace(/^\/+/, "");
+    const parts = clean.split("/").filter(Boolean);
+    if (parts.length === 0) continue;
+
+    let curr = root;
+    for (let i = 0; i < parts.length - 1; i++) {
+      const dir = parts[i];
+      if (!curr.dirs.has(dir)) {
+        curr.dirs.set(dir, { dirs: new Map(), files: [] });
+      }
+      curr = curr.dirs.get(dir)!;
+    }
+    curr.files.push(parts[parts.length - 1]);
+  }
+
+  const lines: string[] = [`${rootLabel}/`];
+
+  const render = (node: TreeNode, prefix: string) => {
+    const dirs = Array.from(node.dirs.keys()).sort();
+    const files = [...node.files].sort();
+
+    for (let i = 0; i < dirs.length; i++) {
+      const dirName = dirs[i];
+      const isLast = i === dirs.length - 1 && files.length === 0;
+      lines.push(`${prefix}${isLast ? "└── " : "├── "}${dirName}/`);
+      render(node.dirs.get(dirName)!, `${prefix}${isLast ? "    " : "│   "}`);
+    }
+
+    for (let i = 0; i < files.length; i++) {
+      const isLast = i === files.length - 1;
+      lines.push(`${prefix}${isLast ? "└── " : "├── "}${files[i]}`);
+    }
+  };
+
+  render(root, "");
+  return lines.join("\n");
+}
+
+/**
  * Basic PDF text sanitizer / stream extractor without heavy canvas dependencies.
  */
 function extractBasicPdfText(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
   let raw = "";
-  // Decode in chunks to avoid stack overflow
   const chunkSize = 16384;
   for (let i = 0; i < bytes.length; i += chunkSize) {
     const chunk = bytes.subarray(i, i + chunkSize);
     raw += String.fromCharCode.apply(null, Array.from(chunk));
   }
 
-  // Find all text inside parentheses following 'Tj' or 'TJ' operators in PDF
   const textTokens: string[] = [];
   const tjRegex = /\(([^)]+)\)\s*Tj/g;
   let match: RegExpExecArray | null;
@@ -264,7 +363,6 @@ function extractBasicPdfText(buffer: ArrayBuffer): string {
     return textTokens.join(" ");
   }
 
-  // Fallback: extract printable ASCII / UTF-8 text strings of length >= 4
   const printableStrings = raw.match(/[\x20-\x7E\t\r\n]{5,}/g);
   if (printableStrings && printableStrings.length > 0) {
     return printableStrings
@@ -276,234 +374,539 @@ function extractBasicPdfText(buffer: ArrayBuffer): string {
   return "PDF content extracted.";
 }
 
+export interface CollectedUploadFile {
+  file: File;
+  relativePath: string;
+}
+
+export type RagUploadInput = File | File[] | FileList | CollectedUploadFile[];
+
+function isCollectedUploadFile(item: File | CollectedUploadFile): item is CollectedUploadFile {
+  return (
+    typeof item === "object" &&
+    item !== null &&
+    "file" in item &&
+    "relativePath" in item &&
+    item.file instanceof File
+  );
+}
+
+function normalizeUploadInput(input: RagUploadInput): CollectedUploadFile[] {
+  if (input instanceof File) {
+    const rel = (input as File & { webkitRelativePath?: string }).webkitRelativePath;
+    return [{ file: input, relativePath: (rel || input.name).replace(/\\/g, "/").replace(/^\/+/, "") }];
+  }
+  const items = Array.from(input as ArrayLike<File | CollectedUploadFile>);
+  return items.map((item) => {
+    if (isCollectedUploadFile(item)) {
+      return {
+        file: item.file,
+        relativePath: (item.relativePath || item.file.name).replace(/\\/g, "/").replace(/^\/+/, ""),
+      };
+    }
+    const rel = (item as File & { webkitRelativePath?: string }).webkitRelativePath;
+    return {
+      file: item,
+      relativePath: (rel || item.name).replace(/\\/g, "/").replace(/^\/+/, ""),
+    };
+  });
+}
+
+function isZipUpload(file: File): boolean {
+  const lower = file.name.toLowerCase();
+  return (
+    lower.endsWith(".zip") ||
+    file.type === "application/zip" ||
+    file.type === "application/x-zip-compressed" ||
+    file.type === "multipart/x-zip"
+  );
+}
+
+function appendFileChunks(
+  filePath: string,
+  fileSize: number,
+  content: string,
+  files: IngestedFileSummary[],
+  chunks: DocumentChunk[],
+  fileContents: Record<string, string>
+): boolean {
+  if (!content || content.trim().length === 0) return false;
+
+  const fileChunks = chunkText(content);
+  if (fileChunks.length === 0) return false;
+
+  const ext = filePath.split(".").pop() || "txt";
+  fileContents[filePath] = content;
+
+  files.push({
+    id: `f-${Math.random().toString(36).substring(2, 9)}`,
+    name: filePath,
+    size: fileSize || content.length,
+    type: ext,
+    chunkCount: fileChunks.length,
+    timestamp: Date.now(),
+  });
+
+  fileChunks.forEach((cText, idx) => {
+    chunks.push({
+      id: `chk-${Math.random().toString(36).substring(2, 9)}`,
+      fileName: filePath,
+      fileType: ext,
+      chunkIndex: idx + 1,
+      totalChunks: fileChunks.length,
+      text: cText,
+      charCount: cText.length,
+    });
+  });
+
+  return true;
+}
+
+async function readBlobAsArrayBuffer(blob: Blob): Promise<ArrayBuffer> {
+  if (typeof blob.arrayBuffer === "function") {
+    return blob.arrayBuffer();
+  }
+  return new Promise<ArrayBuffer>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as ArrayBuffer);
+    reader.onerror = () => reject(reader.error ?? new Error("Failed to read file bytes"));
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
+async function readBlobAsText(blob: Blob): Promise<string> {
+  if (typeof blob.text === "function") {
+    return blob.text();
+  }
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
+    reader.onerror = () => reject(reader.error ?? new Error("Failed to read file text"));
+    reader.readAsText(blob);
+  });
+}
+
 /**
- * Extracts and chunks files from a .zip or single file upload.
+ * Extracts and chunks files from a .zip, single file, multiple files, or folder upload.
  */
 export async function extractAndChunkFiles(
-  file: File,
+  input: RagUploadInput,
   onProgress?: (status: string, percent?: number) => void
-): Promise<{ sourceName: string; files: IngestedFileSummary[]; chunks: DocumentChunk[] }> {
-  const isZip =
-    file.name.toLowerCase().endsWith(".zip") ||
-    file.type === "application/zip" ||
-    file.type === "application/x-zip-compressed";
+): Promise<{
+  sourceName: string;
+  files: IngestedFileSummary[];
+  chunks: DocumentChunk[];
+  fileContents: Record<string, string>;
+  folderTree: string;
+}> {
+  const collected = normalizeUploadInput(input);
+  if (collected.length === 0) {
+    throw new Error("No files were selected for indexing.");
+  }
 
   const chunks: DocumentChunk[] = [];
   const files: IngestedFileSummary[] = [];
+  const fileContents: Record<string, string> = {};
 
-  if (isZip) {
-    onProgress?.("Reading zip archive...", 10);
-    const arrayBuffer = await file.arrayBuffer();
-    const zip = await JSZip.loadAsync(arrayBuffer);
+  const isMultiOrFolder =
+    collected.length > 1 || collected.some((item) => item.relativePath.includes("/"));
 
-    const entries = Object.values(zip.files).filter((entry) => !entry.dir && isAllowedFile(entry.name));
+  let processedSteps = 0;
+  const totalSteps = collected.length;
 
-    if (entries.length === 0) {
-      throw new Error("No readable text or code files found in the zip archive.");
-    }
+  for (const { file, relativePath } of collected) {
+    processedSteps++;
 
-    let processedCount = 0;
-    const totalEntries = entries.length;
+    if (isZipUpload(file)) {
+      onProgress?.(`Extracting zip archive ${file.name}...`, 15);
+      const arrayBuffer = await readBlobAsArrayBuffer(file);
+      const zip = await JSZip.loadAsync(arrayBuffer);
 
-    for (const entry of entries) {
-      processedCount++;
-      const pct = Math.round(10 + (processedCount / totalEntries) * 40);
-      onProgress?.(`Extracting ${entry.name} (${processedCount}/${totalEntries})...`, pct);
+      const entries = Object.values(zip.files).filter(
+        (entry) => !entry.dir && isAllowedFile(entry.name)
+      );
 
-      try {
-        let content = "";
-        if (entry.name.toLowerCase().endsWith(".pdf")) {
-          const buf = await entry.async("arraybuffer");
-          content = extractBasicPdfText(buf);
-        } else {
-          content = await entry.async("string");
-        }
-
-        if (!content || content.trim().length < 15) continue;
-
-        const fileChunks = chunkText(content);
-        if (fileChunks.length === 0) continue;
-
-        files.push({
-          id: `f-${Math.random().toString(36).substring(2, 9)}`,
-          name: entry.name,
-          size: content.length,
-          type: entry.name.split(".").pop() || "txt",
-          chunkCount: fileChunks.length,
-          timestamp: Date.now(),
-        });
-
-        fileChunks.forEach((cText, idx) => {
-          chunks.push({
-            id: `chk-${Math.random().toString(36).substring(2, 9)}`,
-            fileName: entry.name,
-            fileType: entry.name.split(".").pop() || "txt",
-            chunkIndex: idx + 1,
-            totalChunks: fileChunks.length,
-            text: cText,
-            charCount: cText.length,
-          });
-        });
-      } catch (err) {
-        console.warn(`[localRag] Skipped unreadable entry: ${entry.name}`, err);
+      if (entries.length === 0 && collected.length === 1) {
+        throw new Error("No readable text or code files found in the zip archive.");
       }
-    }
-  } else {
-    // Single file upload (.txt, .md, .js, .ts, .json, .pdf)
-    onProgress?.(`Reading ${file.name}...`, 25);
-    let content = "";
-    if (file.name.toLowerCase().endsWith(".pdf")) {
-      const buf = await file.arrayBuffer();
-      content = extractBasicPdfText(buf);
-    } else {
-      content = await file.text();
+
+      let entryIdx = 0;
+      const totalEntries = entries.length || 1;
+      for (const entry of entries) {
+        entryIdx++;
+        const pct = Math.round(15 + (entryIdx / totalEntries) * 55);
+        onProgress?.(`Indexing ${entry.name} (${entryIdx}/${totalEntries})...`, pct);
+
+        try {
+          const content = entry.name.toLowerCase().endsWith(".pdf")
+            ? extractBasicPdfText(await entry.async("arraybuffer"))
+            : await entry.async("string");
+          appendFileChunks(entry.name, content.length, content, files, chunks, fileContents);
+        } catch (err) {
+          console.warn(`[localRag] Skipped unreadable entry: ${entry.name}`, err);
+        }
+      }
+      continue;
     }
 
-    if (!content || content.trim().length < 15) {
-      throw new Error(`The file ${file.name} is empty or unreadable.`);
+    if (isMultiOrFolder && !isAllowedFile(relativePath)) {
+      continue;
     }
 
-    const fileChunks = chunkText(content);
-    files.push({
-      id: `f-${Math.random().toString(36).substring(2, 9)}`,
-      name: file.name,
-      size: file.size,
-      type: file.name.split(".").pop() || "txt",
-      chunkCount: fileChunks.length,
-      timestamp: Date.now(),
-    });
+    const pct = Math.round(15 + (processedSteps / totalSteps) * 55);
+    onProgress?.(`Reading ${relativePath} (${processedSteps}/${totalSteps})...`, pct);
 
-    fileChunks.forEach((cText, idx) => {
-      chunks.push({
-        id: `chk-${Math.random().toString(36).substring(2, 9)}`,
-        fileName: file.name,
-        fileType: file.name.split(".").pop() || "txt",
-        chunkIndex: idx + 1,
-        totalChunks: fileChunks.length,
-        text: cText,
-        charCount: cText.length,
-      });
-    });
+    try {
+      const content = relativePath.toLowerCase().endsWith(".pdf")
+        ? extractBasicPdfText(await readBlobAsArrayBuffer(file))
+        : await readBlobAsText(file);
+
+      const appended = appendFileChunks(relativePath, file.size, content, files, chunks, fileContents);
+      if (!appended && !isMultiOrFolder) {
+        throw new Error(`The file ${file.name} is empty or unreadable.`);
+      }
+    } catch (err) {
+      if (!isMultiOrFolder) {
+        throw err instanceof Error ? err : new Error(String(err));
+      }
+      console.warn(`[localRag] Skipped unreadable file: ${relativePath}`, err);
+    }
   }
 
   if (chunks.length === 0) {
-    throw new Error("No extractable text chunks could be produced from the selected upload.");
+    throw new Error(
+      isMultiOrFolder
+        ? "No readable text, document, or code files found in the selected folder/files."
+        : "No extractable text chunks could be produced from the selected upload."
+    );
   }
 
+  let sourceName = collected[0].relativePath;
+  if (collected.length > 1 || collected[0].relativePath.includes("/")) {
+    const roots = new Set(
+      collected
+        .map((c) => {
+          const parts = c.relativePath.split("/");
+          return parts.length > 1 ? parts[0] : "";
+        })
+        .filter(Boolean)
+    );
+    if (roots.size === 1) {
+      sourceName = `${Array.from(roots)[0]}/ (${files.length} files)`;
+    } else {
+      sourceName = `${files.length} files`;
+    }
+  }
+
+  const folderTree = buildFolderTree(
+    files.map((f) => f.name),
+    sourceName.replace(/\/.*$/, "") || "workspace"
+  );
+
   return {
-    sourceName: file.name,
+    sourceName,
     files,
     chunks,
+    fileContents,
+    folderTree,
   };
 }
 
 /**
- * Checks connectivity to the local Ollama instance and verifies model availability.
+ * Checks the server-side MCP LocalFileServer + Gemini hybrid backend status.
  */
-export async function checkOllamaHealth(
-  baseUrl: string = DEFAULT_OLLAMA_CONFIG.baseUrl
-): Promise<OllamaStatus> {
-  const cleanBase = baseUrl.replace(/\/+$/, "");
-
+export async function checkHybridBackendStatus(): Promise<HybridBackendStatus> {
   try {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 2500);
-
-    const resp = await fetch(`${cleanBase}/api/tags`, {
-      signal: controller.signal,
-    });
+    const timeoutId = setTimeout(() => controller.abort(), 3000);
+    const resp = await fetch("/api/mcp/status", { signal: controller.signal });
     clearTimeout(timeoutId);
 
     if (resp.ok) {
-      const json = await resp.json();
-      const models = Array.isArray(json.models)
-        ? json.models.map((m: { name?: string }) => m.name || "")
-        : [];
-
-      const hasEmbedding = models.some((m: string) =>
-        m.toLowerCase().includes("nomic-embed-text")
-      );
-      const hasLlm = models.some((m: string) =>
-        m.toLowerCase().includes("qwen2.5-coder")
-      );
-
-      return {
-        online: true,
-        availableModels: models,
-        hasEmbeddingModel: hasEmbedding,
-        hasLlmModel: hasLlm,
-      };
+      return (await resp.json()) as HybridBackendStatus;
     }
-  } catch {
-    // Ollama is offline or unreachable directly on the client machine
+
+    const errText = await resp.text().catch(() => "");
+    return {
+      online: false,
+      mcpServer: "LocalFileServer",
+      tools: [],
+      geminiConfigured: false,
+      geminiModel: DEFAULT_HYBRID_CONFIG.llmModel,
+      activeWorkspace: null,
+      error: errText || `Backend status check returned HTTP ${resp.status}`,
+    };
+  } catch (err) {
+    return {
+      online: false,
+      mcpServer: "LocalFileServer",
+      tools: [],
+      geminiConfigured: false,
+      geminiModel: DEFAULT_HYBRID_CONFIG.llmModel,
+      activeWorkspace: null,
+      error:
+        err instanceof Error
+          ? err.message
+          : "Unable to reach /api/mcp/status backend endpoint.",
+    };
+  }
+}
+
+/**
+ * Registers extracted workspace files and chunks as persistent MCP Working Sparks on the server.
+ */
+export async function registerWorkspaceWithMcp(opts: {
+  sourceName: string;
+  files: IngestedFileSummary[];
+  chunks: DocumentChunk[];
+  fileContents: Record<string, string>;
+}): Promise<{ ok: boolean; folderTree: string; fileCount: number; chunkCount: number }> {
+  const payload = {
+    sourceName: opts.sourceName,
+    files: opts.files.map((f) => ({
+      name: f.name,
+      size: f.size,
+      type: f.type,
+      content: opts.fileContents[f.name] || "",
+    })),
+    chunks: opts.chunks,
+  };
+
+  const resp = await fetch("/api/mcp/register", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => "");
+    throw new Error(errText || `Failed to register workspace with MCP (${resp.status})`);
   }
 
-  return {
-    online: false,
-    availableModels: [],
-    hasEmbeddingModel: false,
-    hasLlmModel: false,
-    error: `Could not connect to Ollama at ${baseUrl}. Ensure Ollama is running ('ollama serve') with OLLAMA_ORIGINS="*".`,
+  return (await resp.json()) as {
+    ok: boolean;
+    folderTree: string;
+    fileCount: number;
+    chunkCount: number;
   };
 }
 
 /**
- * Generates an embedding vector using the local Ollama /api/embeddings endpoint.
+ * Invokes MCP read_folder_structure(path) on the server to scan & register a local directory.
  */
-export async function generateOllamaEmbedding(
-  text: string,
-  model: string = DEFAULT_OLLAMA_CONFIG.embeddingModel,
-  baseUrl: string = DEFAULT_OLLAMA_CONFIG.baseUrl
-): Promise<number[]> {
-  const cleanBase = baseUrl.replace(/\/+$/, "");
-  const payload = {
-    model,
-    prompt: text,
+export async function scanFolderWithMcp(folderPath: string): Promise<{
+  tree: string;
+  index: LocalRagIndex;
+}> {
+  const resp = await fetch("/api/mcp/tools/read_folder_structure", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path: folderPath, register: true }),
+  });
+
+  if (!resp.ok) {
+    const raw = await resp.text().catch(() => "");
+    let msg = raw;
+    try {
+      const parsed = JSON.parse(raw) as { error?: { message?: string } };
+      msg = parsed.error?.message || raw;
+    } catch {
+      // keep raw
+    }
+    throw new Error(msg || `MCP read_folder_structure failed (${resp.status})`);
+  }
+
+  const data = (await resp.json()) as {
+    tree: string;
+    workspace: {
+      sourceName: string;
+      rootPath?: string;
+      folderTree: string;
+      files: IngestedFileSummary[];
+      chunks: DocumentChunk[];
+      totalChunks: number;
+    };
   };
 
-  const urlsToTry = [
-    `${cleanBase}/api/embeddings`,
-    `${cleanBase}/api/embed`,
-  ];
+  return {
+    tree: data.tree,
+    index: {
+      sourceName: data.workspace.sourceName,
+      files: data.workspace.files,
+      chunks: data.workspace.chunks,
+      totalChunks: data.workspace.totalChunks,
+      indexedAt: Date.now(),
+      embeddingModel: DEFAULT_HYBRID_CONFIG.embeddingModel,
+      llmModel: DEFAULT_HYBRID_CONFIG.llmModel,
+      folderTree: data.workspace.folderTree,
+      rootPath: data.workspace.rootPath,
+      mcpSynced: true,
+    },
+  };
+}
 
-  let lastError: Error | null = null;
+/**
+ * Invokes MCP read_file_content(filePath) against active working sparks or server path.
+ */
+export async function readFileWithMcp(filePath: string): Promise<{
+  filePath: string;
+  content: string;
+  source: "sparks" | "filesystem";
+}> {
+  const resp = await fetch("/api/mcp/tools/read_file_content", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ filePath }),
+  });
 
-  for (const url of urlsToTry) {
-    try {
-      const isEmbedV2 = url.endsWith("/embed");
-      const body = isEmbedV2
-        ? JSON.stringify({ model, input: text })
-        : JSON.stringify(payload);
+  if (!resp.ok) {
+    const raw = await resp.text().catch(() => "");
+    throw new Error(raw || `MCP read_file_content failed (${resp.status})`);
+  }
 
-      const resp = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body,
-      });
+  return (await resp.json()) as {
+    filePath: string;
+    content: string;
+    source: "sparks" | "filesystem";
+  };
+}
 
-      if (!resp.ok) {
-        const errText = await resp.text();
-        throw new Error(`Ollama embedding error (${resp.status}): ${errText}`);
+export async function clearMcpWorkspaceBackend(): Promise<void> {
+  try {
+    await fetch("/api/mcp/clear", { method: "DELETE" });
+  } catch {
+    // Ignore transient network errors on clear
+  }
+}
+
+/**
+ * Client-side lexical TF-IDF / path matching working-sparks retrieval (no external Ollama required).
+ */
+export function retrieveSparksLocally(
+  query: string,
+  chunks: DocumentChunk[],
+  topK: number = DEFAULT_HYBRID_CONFIG.topK
+): RetrievalResult[] {
+  if (!query.trim() || chunks.length === 0) return [];
+
+  const tokenize = (s: string) =>
+    s
+      .toLowerCase()
+      .split(/[^a-z0-9_./-]+/)
+      .filter((t) => t.length >= 2);
+
+  const terms = Array.from(new Set(tokenize(query)));
+  if (terms.length === 0) {
+    return chunks.slice(0, topK).map((chunk, i) => ({
+      chunk,
+      similarity: Math.max(0.45, 0.85 - i * 0.06),
+    }));
+  }
+
+  const scored: RetrievalResult[] = [];
+  for (const chunk of chunks) {
+    const lowerFile = chunk.fileName.toLowerCase();
+    const lowerBody = chunk.text.toLowerCase();
+    let score = 0;
+    let matched = 0;
+
+    for (const term of terms) {
+      const inFile = lowerFile.includes(term) ? 2.5 : 0;
+      let count = 0;
+      let pos = lowerBody.indexOf(term);
+      while (pos !== -1 && count < 6) {
+        count++;
+        pos = lowerBody.indexOf(term, pos + term.length);
       }
+      if (inFile > 0 || count > 0) {
+        matched++;
+        score += inFile + count * 0.7;
+      }
+    }
 
-      const json = await resp.json();
-      if (Array.isArray(json.embedding)) {
-        return json.embedding;
-      }
-      if (Array.isArray(json.embeddings) && Array.isArray(json.embeddings[0])) {
-        return json.embeddings[0];
-      }
-    } catch (err) {
-      lastError = err instanceof Error ? err : new Error(String(err));
+    if (score > 0) {
+      const similarity = Math.min(0.99, 0.35 + (matched / terms.length) * 0.35 + Math.min(score / 12, 0.29));
+      scored.push({ chunk, similarity });
     }
   }
 
-  throw (
-    lastError ||
-    new Error(
-      `Failed to generate embedding with Ollama model '${model}'. Ensure Ollama is running and model is pulled: 'ollama pull ${model}'`
-    )
-  );
+  scored.sort((a, b) => b.similarity - a.similarity);
+
+  if (scored.length === 0) {
+    return chunks.slice(0, Math.min(topK, 3)).map((chunk, i) => ({
+      chunk,
+      similarity: Math.max(0.35, 0.52 - i * 0.05),
+    }));
+  }
+
+  return scored.slice(0, topK);
+}
+
+/**
+ * Streams response from the server-side Hybrid Gemini + MCP endpoint (/api/gemini/hybrid).
+ */
+export async function streamGeminiHybridGeneration(opts: {
+  query: string;
+  messages?: Array<{ role: "user" | "assistant"; content: string }>;
+  mode?: "regular" | "dev";
+  tone?: string;
+  model?: string;
+  signal?: AbortSignal;
+  onContext?: (ctx: ChatContext) => void;
+  onMedia?: (media: MediaAttachment[]) => void;
+  onMediaStatus?: (status: MediaStatusEvent) => void;
+  onReasoning?: (delta: string) => void;
+  onChunk: (token: string) => void;
+}): Promise<{ text: string; media: MediaAttachment[]; receivedDone: boolean }> {
+  const resp = await fetch("/api/gemini/hybrid", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      query: opts.query,
+      messages: opts.messages,
+      mode: opts.mode,
+      tone: opts.tone,
+      model: opts.model,
+      topK: DEFAULT_HYBRID_CONFIG.topK,
+    }),
+    signal: opts.signal,
+  });
+
+  if (!resp.ok) {
+    const rawBody = await resp.text().catch(() => "");
+    let msg = `Hybrid Gemini + MCP request failed (${resp.status})`;
+    try {
+      const parsed = JSON.parse(rawBody) as { error?: { message?: string } | string };
+      if (typeof parsed.error === "string") msg = parsed.error;
+      else if (parsed.error?.message) msg = parsed.error.message;
+    } catch {
+      if (rawBody.trim()) msg = rawBody.trim();
+    }
+    throw new HybridApiError(resp.status, rawBody, msg);
+  }
+
+  const reader = resp.body?.getReader();
+  if (!reader) {
+    throw new Error("Hybrid Gemini response stream is unavailable.");
+  }
+
+  let fullText = "";
+  let mediaItems: MediaAttachment[] = [];
+  const { receivedDone } = await consumeSseStream(reader, {
+    onContext: opts.onContext,
+    onReasoning: opts.onReasoning,
+    onMediaStatus: opts.onMediaStatus,
+    onMedia: (items) => {
+      mediaItems = items;
+      opts.onMedia?.(items);
+    },
+    onToken: (token) => {
+      fullText += token;
+      opts.onChunk(token);
+    },
+  });
+
+  return { text: fullText, media: mediaItems, receivedDone };
 }
 
 /**
@@ -526,64 +929,50 @@ export function cosineSimilarity(a: number[], b: number[]): number {
 }
 
 /**
- * Embeds all chunks in an index sequentially with progress reporting.
+ * Legacy helper retained for compatibility with pure unit tests and optional local Ollama inspection.
  */
-export async function embedAllChunks(
-  chunks: DocumentChunk[],
-  model: string = DEFAULT_OLLAMA_CONFIG.embeddingModel,
-  baseUrl: string = DEFAULT_OLLAMA_CONFIG.baseUrl,
-  onProgress?: (current: number, total: number, message: string) => void
-): Promise<DocumentChunk[]> {
-  const embeddedChunks: DocumentChunk[] = [];
-  const total = chunks.length;
-
-  for (let i = 0; i < total; i++) {
-    const chunk = chunks[i];
-    onProgress?.(
-      i + 1,
-      total,
-      `Embedding chunk ${i + 1}/${total} via ${model} (${chunk.fileName})...`
-    );
-
-    // Truncate overly long chunk if needed for embedding context
-    const textToEmbed = chunk.text.slice(0, 2048);
-    const embedding = await generateOllamaEmbedding(textToEmbed, model, baseUrl);
-    embeddedChunks.push({
-      ...chunk,
-      embedding,
-    });
-  }
-
-  return embeddedChunks;
-}
-
-/**
- * Performs vector search: embeds query and retrieves top K matching chunks by cosine similarity.
- */
-export async function retrieveRelevantChunks(
-  query: string,
-  chunks: DocumentChunk[],
-  topK: number = DEFAULT_OLLAMA_CONFIG.topK,
-  model: string = DEFAULT_OLLAMA_CONFIG.embeddingModel,
+export async function checkOllamaHealth(
   baseUrl: string = DEFAULT_OLLAMA_CONFIG.baseUrl
-): Promise<RetrievalResult[]> {
-  if (!query.trim() || chunks.length === 0) return [];
+): Promise<OllamaStatus> {
+  const cleanBase = baseUrl.replace(/\/+$/, "");
 
-  // Generate query embedding
-  const queryEmbedding = await generateOllamaEmbedding(query.trim(), model, baseUrl);
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 2500);
 
-  // Score all chunks
-  const scored: RetrievalResult[] = [];
-  for (const chunk of chunks) {
-    if (!chunk.embedding || chunk.embedding.length === 0) continue;
-    const similarity = cosineSimilarity(queryEmbedding, chunk.embedding);
-    scored.push({ chunk, similarity });
+    const resp = await fetch(`${cleanBase}/api/tags`, {
+      signal: controller.signal,
+    });
+    clearTimeout(timeoutId);
+
+    if (resp.ok) {
+      const json = await resp.json();
+      const models = Array.isArray(json.models)
+        ? json.models.map((m: { name?: string }) => m.name || "")
+        : [];
+
+      return {
+        online: true,
+        availableModels: models,
+        hasEmbeddingModel: models.some((m: string) =>
+          m.toLowerCase().includes("nomic-embed-text")
+        ),
+        hasLlmModel: models.some((m: string) =>
+          m.toLowerCase().includes("qwen2.5-coder")
+        ),
+      };
+    }
+  } catch {
+    // Offline
   }
 
-  // Sort descending by similarity score
-  scored.sort((a, b) => b.similarity - a.similarity);
-
-  return scored.slice(0, topK);
+  return {
+    online: false,
+    availableModels: [],
+    hasEmbeddingModel: false,
+    hasLlmModel: false,
+    error: `Ollama not detected at ${baseUrl}. Hybrid MCP + Gemini mode operates without requiring Ollama.`,
+  };
 }
 
 /**
@@ -604,8 +993,8 @@ export function buildRagSystemPrompt(retrievals: RetrievalResult[]): string {
     })
     .join("\n\n--------------------\n\n");
 
-  return `You are an expert software engineer and AI workspace assistant powered by local Qwen 2.5 Coder.
-Use the following retrieved context chunks extracted from the user's uploaded repository/documents to answer their question accurately.
+  return `You are an expert software engineer and AI workspace assistant powered by Hybrid Gemini + MCP.
+Use the following retrieved working sparks extracted from the user's uploaded repository/documents to answer their question accurately.
 
 Strict Grounding Rules:
 1. Prioritize and cite the provided files and code snippets accurately when answering.
@@ -619,125 +1008,7 @@ ${contextSnippets}
 --- RETRIEVED CONTEXT END ---`;
 }
 
-/**
- * Streams completion from the local Ollama /api/generate endpoint with qwen2.5-coder:7b.
- */
-export async function streamOllamaGeneration({
-  prompt,
-  systemPrompt,
-  model = DEFAULT_OLLAMA_CONFIG.llmModel,
-  baseUrl = DEFAULT_OLLAMA_CONFIG.baseUrl,
-  signal,
-  onChunk,
-}: {
-  prompt: string;
-  systemPrompt: string;
-  model?: string;
-  baseUrl?: string;
-  signal?: AbortSignal;
-  onChunk: (token: string) => void;
-}): Promise<string> {
-  const cleanBase = baseUrl.replace(/\/+$/, "");
-  const payload = {
-    model,
-    prompt,
-    system: systemPrompt,
-    stream: true,
-    options: {
-      temperature: 0.3,
-      top_p: 0.9,
-    },
-  };
-
-  const urlsToTry = [`${cleanBase}/api/generate`];
-  let responseBody: ReadableStream<Uint8Array> | null = null;
-  let lastErr: Error | null = null;
-
-  for (const url of urlsToTry) {
-    try {
-      const resp = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-        signal,
-      });
-
-      if (!resp.ok) {
-        const errText = await resp.text();
-        throw new Error(`Ollama generation error (${resp.status}): ${errText}`);
-      }
-
-      if (resp.body) {
-        responseBody = resp.body;
-        break;
-      }
-    } catch (err) {
-      if (err instanceof Error && err.name === "AbortError") {
-        throw err;
-      }
-      lastErr = err instanceof Error ? err : new Error(String(err));
-    }
-  }
-
-  if (!responseBody) {
-    throw (
-      lastErr ||
-      new Error(
-        `Failed to connect to Ollama at ${baseUrl}. Ensure model '${model}' is pulled: 'ollama pull ${model}' and Ollama is running ('ollama serve').`
-      )
-    );
-  }
-
-  const reader = responseBody.getReader();
-  const decoder = new TextDecoder("utf-8");
-  let fullText = "";
-  let buffer = "";
-
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-
-    buffer += decoder.decode(value, { stream: true });
-    let newlineIdx: number;
-
-    while ((newlineIdx = buffer.indexOf("\n")) !== -1) {
-      const line = buffer.slice(0, newlineIdx).trim();
-      buffer = buffer.slice(newlineIdx + 1);
-
-      if (!line) continue;
-
-      try {
-        const parsed = JSON.parse(line);
-        if (parsed.response) {
-          fullText += parsed.response;
-          onChunk(parsed.response);
-        }
-        if (parsed.done) {
-          return fullText;
-        }
-      } catch {
-        // partial json, wait for next chunk
-      }
-    }
-  }
-
-  // Handle any trailing buffer
-  if (buffer.trim()) {
-    try {
-      const parsed = JSON.parse(buffer.trim());
-      if (parsed.response) {
-        fullText += parsed.response;
-        onChunk(parsed.response);
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  return fullText;
-}
-
-// Local Storage Persistence for Local RAG Index
+// Local Storage Persistence for Workspace Index
 const LOCAL_RAG_STORAGE_KEY = "austech_local_rag_index_v1";
 
 export function saveLocalRagIndex(index: LocalRagIndex | null): void {

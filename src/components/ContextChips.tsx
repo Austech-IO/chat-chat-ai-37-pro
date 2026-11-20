@@ -60,7 +60,7 @@ export function ContextChips({ context }: { context: ChatContext | null }) {
                   p.{c.page_number}
                 </span>
               )}
-              <span className="rounded bg-emerald-500/10 px-1 py-0.2 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+              <span className="rounded bg-emerald-500/10 px-1 py-0.5 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
                 {confidence}%
               </span>
             </button>

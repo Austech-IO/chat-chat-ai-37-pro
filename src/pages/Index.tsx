@@ -3,7 +3,7 @@ import { Link } from "react-router-dom";
 import {
   Send, Settings2, Loader2, ArrowUp, ArrowDown,
   Trash2, ThumbsUp, Copy, RefreshCw, ChevronDown, Check,
-  FileArchive, Eye, AlertTriangle, FileCode, X,
+  FileArchive, FolderUp, Eye, AlertTriangle, FileCode, X, Activity,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -23,6 +23,8 @@ import { useDailyUsage } from "@/hooks/useDailyUsage";
 import { KnowledgePanel } from "@/components/KnowledgePanel";
 import { ContextChips } from "@/components/ContextChips";
 import { AdaptiveResponseCard } from "@/components/AdaptiveResponseCard";
+import { MediaAttachmentGallery } from "@/components/MediaAttachmentGallery";
+import { OllamaDiagnostics } from "@/components/OllamaDiagnostics";
 import { StreamingMarkdown } from "@/components/StreamingMarkdown";
 import { useSmoothedStream } from "@/hooks/useSmoothedStream";
 import { useSmartScroll } from "@/hooks/useSmartScroll";
@@ -33,28 +35,29 @@ import {
   type ChatErrorBanner,
 } from "@/lib/chatStream";
 import { useLocalRag } from "@/hooks/useLocalRag";
+import { useProviderModels } from "@/hooks/useProviderModels";
+import { isOllamaSelection } from "@/lib/providers";
 import type { RetrievalResult } from "@/lib/localRag";
+import {
+  LOCAL_RAG_INPUT_ACCEPT,
+  collectFilesFromDataTransfer,
+  collectFilesFromFileList,
+  type CollectedFile,
+} from "@/lib/uploadTraversal";
 import type { ChatContext } from "@/features/memory/types";
+import type { MediaAttachment, MediaStatusEvent } from "@/types/media";
 
 type Role = "user" | "assistant";
 type Msg = {
   role: Role;
   content: string;
+  reasoning?: string;
   context?: ChatContext | null;
+  media?: MediaAttachment[];
   isAdaptive?: boolean;
 };
 
-const MODELS = [
-  { id: "Auto", label: "✦ Auto", provider: "Hybrid", desc: "Auto-routes best model for the task" },
-  { id: "ollama/qwen2.5-coder:7b", label: "Qwen 2.5 Coder (Local RAG)", provider: "Ollama Local", desc: "Local RAG via nomic-embed-text & qwen2.5-coder:7b" },
-  { id: "openai/gpt-5", label: "GPT-5", provider: "OpenAI", desc: "Complex reasoning & code synthesis" },
-  { id: "anthropic/claude-sonnet", label: "Claude 3.5 Sonnet", provider: "OpenRouter", desc: "Nuanced writing, reasoning & architecture" },
-  { id: "google/gemini-3-flash-preview", label: "Gemini 3 Flash", provider: "Google", desc: "Low-latency multimodal reasoning" },
-  { id: "deepseek/deepseek-chat", label: "DeepSeek V3", provider: "OpenRouter", desc: "Cost-efficient reasoning & math" },
-  { id: "qwen-max", label: "Qwen Max", provider: "Alibaba", desc: "State of the art reasoning & logic" },
-  { id: "google/gemini-2.5-pro", label: "Gemini 2.5 Pro", provider: "Google", desc: "Deep multi-step reasoning" },
-  { id: "qwen-plus", label: "Qwen Plus", provider: "Alibaba", desc: "Balanced reasoning & tool calling" },
-] as const;
+// Static cloud/hybrid & live-discovered Ollama models are loaded via useProviderModels()
 
 const TONES = [
   { id: "polite", label: "Polite" },
@@ -93,16 +96,20 @@ export default function Index() {
   const convs = useConversations();
   const usage = useDailyUsage();
 
+  const providerCatalog = useProviderModels();
   const [messages, setMessages] = useState<Msg[]>([]);
   const [input, setInput] = useState("");
   const [selectedModel, setSelectedModel] = useState<string>(() => {
-    return localStorage.getItem("austech_active_model") || "Auto";
+    const saved = localStorage.getItem("austech_active_model");
+    return saved || "Auto";
   });
   const [tone, setTone] = useState<string>("neutral");
   const [devMode, setDevMode] = useState(false);
   const [isStreaming, setIsStreaming] = useState(false);
   const [chatError, setChatError] = useState<ChatErrorBanner | null>(null);
+  const [mediaRetryStatus, setMediaRetryStatus] = useState<MediaStatusEvent | null>(null);
   const [modelDropdownOpen, setModelDropdownOpen] = useState(false);
+  const [ollamaDiagnosticsOpen, setOllamaDiagnosticsOpen] = useState(false);
   const [sendPulsing, setSendPulsing] = useState(false);
   const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
 
@@ -110,12 +117,33 @@ export default function Index() {
   const abortControllerRef = useRef<AbortController | null>(null);
   const justCreatedConvIdRef = useRef<string | null>(null);
   const assistantContextRef = useRef<ChatContext | null>(null);
+  const assistantMediaRef = useRef<MediaAttachment[]>([]);
+  const assistantReasoningRef = useRef<string>("");
   const isAdaptiveQueryRef = useRef(false);
+  const mediaToastKeyRef = useRef<string | null>(null);
 
-  // Client-side Local RAG Pipeline (Ollama)
+  // Hybrid MCP + Gemini Working Sparks Pipeline
   const localRag = useLocalRag();
   const localFileInputRef = useRef<HTMLInputElement>(null);
+  const localFolderInputRef = useRef<HTMLInputElement>(null);
   const [inspectChunksOpen, setInspectChunksOpen] = useState(false);
+
+  const handleLocalRagSelection = async (collected: CollectedFile[]) => {
+    if (collected.length === 0) return;
+    try {
+      await localRag.ingestFiles(collected);
+      if (selectedModel !== "gemini/hybrid-mcp") {
+        setSelectedModel("gemini/hybrid-mcp");
+        localStorage.setItem("austech_active_model", "gemini/hybrid-mcp");
+        window.dispatchEvent(new Event("austech_model_change"));
+      }
+    } catch {
+      // handled in hook
+    } finally {
+      if (localFileInputRef.current) localFileInputRef.current.value = "";
+      if (localFolderInputRef.current) localFolderInputRef.current.value = "";
+    }
+  };
 
   // User-intent-aware smart auto-scroll
   const smartScroll = useSmartScroll({ bottomThreshold: 48 });
@@ -138,7 +166,12 @@ export default function Index() {
               ? {
                   ...m,
                   content: fullText,
+                  reasoning: assistantReasoningRef.current || m.reasoning,
                   context: assistantContextRef.current ?? m.context,
+                  media:
+                    assistantMediaRef.current.length > 0
+                      ? assistantMediaRef.current
+                      : m.media,
                   isAdaptive: isAdaptiveQueryRef.current || m.isAdaptive,
                 }
               : m
@@ -149,7 +182,12 @@ export default function Index() {
           {
             role: "assistant",
             content: fullText,
+            reasoning: assistantReasoningRef.current || undefined,
             context: assistantContextRef.current,
+            media:
+              assistantMediaRef.current.length > 0
+                ? assistantMediaRef.current
+                : undefined,
             isAdaptive: isAdaptiveQueryRef.current,
           },
         ];
@@ -312,6 +350,8 @@ export default function Index() {
     if (!text || isStreaming) return;
 
     setChatError(null);
+    setMediaRetryStatus(null);
+    mediaToastKeyRef.current = null;
     setSendPulsing(true);
     setTimeout(() => setSendPulsing(false), 400);
 
@@ -320,6 +360,8 @@ export default function Index() {
       (text.toLowerCase().includes("qwen") || text.toLowerCase().includes("gemini"));
     isAdaptiveQueryRef.current = isAdaptiveQuery;
     assistantContextRef.current = null;
+    assistantMediaRef.current = [];
+    assistantReasoningRef.current = "";
 
     const userMsg: Msg = { role: "user", content: text };
     const next = [...messages, userMsg];
@@ -415,41 +457,123 @@ export default function Index() {
       });
     };
 
+    const attachMedia = (mediaItems: MediaAttachment[]) => {
+      if (!mediaItems || mediaItems.length === 0) return;
+      assistantMediaRef.current = mediaItems;
+      setMessages((prev) => {
+        const last = prev[prev.length - 1];
+        if (last?.role === "assistant") {
+          return prev.map((m, i) =>
+            i === prev.length - 1 ? { ...m, media: mediaItems } : m
+          );
+        }
+        return [...prev, { role: "assistant", content: "", media: mediaItems }];
+      });
+    };
+
+    const appendReasoning = (delta: string) => {
+      if (!delta) return;
+      assistantReasoningRef.current += delta;
+      const snapshot = assistantReasoningRef.current;
+      setMessages((prev) => {
+        const last = prev[prev.length - 1];
+        if (last?.role === "assistant") {
+          return prev.map((m, i) =>
+            i === prev.length - 1 ? { ...m, reasoning: snapshot } : m
+          );
+        }
+        return [...prev, { role: "assistant", content: "", reasoning: snapshot }];
+      });
+    };
+
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
-    // LOCAL OLLAMA RAG GENERATION PIPELINE (qwen2.5-coder:7b)
-    if (selectedModel === "ollama/qwen2.5-coder:7b") {
-      try {
-        const health = await localRag.checkHealth();
-        if (!health.online) {
-          smoothedStream.abort();
-          setChatError({
-            title: "Local Ollama Instance Offline",
-            message:
-              'Unable to reach http://localhost:11434. Start Ollama with OLLAMA_ORIGINS="*" ollama serve and ensure nomic-embed-text:latest & qwen2.5-coder:7b are pulled.',
-            retryText: text,
-          });
-          toast({
-            title: "Ollama Offline",
-            description: "Local Ollama is not detected at http://localhost:11434. Please run 'ollama serve'.",
-            variant: "destructive",
-          });
-          setIsStreaming(false);
-          abortControllerRef.current = null;
-          return;
-        }
+    // HYBRID GEMINI / REMOTE OPENCODE / LOCAL OLLAMA + MCP PIPELINE
+    const isTargetLocalOllama =
+      isOllamaSelection(selectedModel) ||
+      providerCatalog.localModels.some(
+        (m) => m.id === selectedModel || m.label === selectedModel
+      );
+    const shouldUseHybridMcp =
+      selectedModel === "gemini/hybrid-mcp" ||
+      selectedModel === "opencode/big-pickle" ||
+      isTargetLocalOllama ||
+      (selectedModel === "Auto" &&
+        (Boolean(localRag.index && localRag.index.chunks.length > 0) ||
+          Boolean(localRag.hybridStatus?.online && localRag.hybridStatus?.geminiConfigured)));
 
+    if (shouldUseHybridMcp) {
+      try {
         if (assistantContextRef.current) {
           setContext(assistantContextRef.current);
         }
 
-        await localRag.generateLocalResponse(
-          text,
-          controller.signal,
-          (token) => smoothedStream.pushChunk(token)
-        );
+        const explicitHybridModel =
+          selectedModel === "opencode/big-pickle" || isTargetLocalOllama
+            ? selectedModel
+            : undefined;
+
+        const handleMediaStatus = (status: MediaStatusEvent) => {
+          setMediaRetryStatus(status);
+          const toastKey = `${status.phase}:${status.stage}:${status.fallbackModel || ""}`;
+          if (mediaToastKeyRef.current === toastKey && status.phase === "retrying") {
+            return;
+          }
+          if (status.phase === "retrying") {
+            mediaToastKeyRef.current = toastKey;
+            toast({
+              title:
+                status.statusCode === 503
+                  ? "Media Generation Busy (503)"
+                  : "Media Generation Rate-Limited",
+              description: status.message,
+            });
+          } else if (status.phase === "fallback") {
+            mediaToastKeyRef.current = toastKey;
+            toast({
+              title: "Switching to Media Fallback Model",
+              description: status.message,
+            });
+          } else if (status.phase === "degraded") {
+            mediaToastKeyRef.current = toastKey;
+            toast({
+              title:
+                status.preservedTier1Count && status.preservedTier1Count > 0
+                  ? "Local MCP Media Preserved"
+                  : "Media Fallback Notice",
+              description: status.message,
+            });
+          }
+        };
+
+        const { receivedDone, media } = await localRag.generateHybridResponse({
+          query: text,
+          messages: next.map((m) => ({ role: m.role, content: m.content })),
+          mode: devMode ? "dev" : "regular",
+          tone,
+          model: explicitHybridModel,
+          signal: controller.signal,
+          onContext: (ctx) => setContext(ctx),
+          onReasoning: (delta) => appendReasoning(delta),
+          onMedia: (mediaItems) => attachMedia(mediaItems),
+          onMediaStatus: handleMediaStatus,
+          onChunk: (token) => smoothedStream.pushChunk(token),
+        });
+
         const finalAnswer = smoothedStream.finish();
+        if (media && media.length > 0) {
+          attachMedia(media);
+        }
+
+        if (!receivedDone && !controller.signal.aborted && !finalAnswer) {
+          setChatError({
+            title: "Stream Ended Unexpectedly",
+            message: "The Hybrid Gemini + MCP server closed the stream before returning a response.",
+            retryText: text,
+          });
+          return;
+        }
 
         if (finalAnswer) {
           try {
@@ -457,7 +581,7 @@ export default function Index() {
               conversation_id: convId,
               role: "assistant",
               content: finalAnswer,
-              model: "ollama/qwen2.5-coder:7b",
+              model: "gemini-4-hydrogen",
               mode: devMode ? "dev" : "regular",
             });
           } catch {
@@ -468,14 +592,28 @@ export default function Index() {
         smoothedStream.abort();
         if (err instanceof Error && err.name === "AbortError") {
           // User aborted cleanly
+        } else if (
+          err &&
+          typeof err === "object" &&
+          "status" in err &&
+          "rawBody" in err
+        ) {
+          const apiErr = err as { status: number; rawBody: string };
+          const parsedError = parseChatErrorResponse(apiErr.status, apiErr.rawBody, text);
+          setChatError(parsedError);
+          toast({
+            title: parsedError.title,
+            description: parsedError.message,
+            variant: "destructive",
+          });
         } else {
           const hadPartial = smoothedStream.getFullText().length > 0;
           const banner = classifyStreamNetworkError(err, hadPartial, text);
           setChatError({
             ...banner,
-            title: "Local Ollama Error",
+            title: banner.title || "Gemini + MCP Error",
           });
-          toast({ title: "Local generation error", description: banner.message, variant: "destructive" });
+          toast({ title: "Gemini + MCP Error", description: banner.message, variant: "destructive" });
         }
       } finally {
         setIsStreaming(false);
@@ -537,6 +675,7 @@ export default function Index() {
 
       const { receivedDone } = await consumeSseStream(reader, {
         onContext: (ctx) => setContext(ctx),
+        onMedia: (mediaItems) => attachMedia(mediaItems),
         onToken: (token) => smoothedStream.pushChunk(token),
       });
 
@@ -595,11 +734,14 @@ export default function Index() {
   };
 
   const activeModelObj =
-    MODELS.find((m) => m.id === selectedModel) || {
+    providerCatalog.allModels.find(
+      (m) => m.id === selectedModel || m.label === selectedModel
+    ) || {
       id: selectedModel,
-      label: selectedModel,
-      provider: "Custom",
+      label: selectedModel.replace(/^ollama\//i, ""),
+      provider: isOllamaSelection(selectedModel) ? "Local (Ollama)" : "Custom",
       desc: "",
+      isLocal: isOllamaSelection(selectedModel),
     };
 
   return (
@@ -630,7 +772,7 @@ export default function Index() {
                   key={card.title}
                   type="button"
                   onClick={() => send(card.prompt)}
-                  className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-4.5 shadow-sm transition-all duration-150 hover:-translate-y-0.5 hover:border-[var(--muted)] hover:shadow-[var(--shadow)] active:scale-[0.98] animate-rise"
+                  className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-5 shadow-sm transition-all duration-150 hover:-translate-y-0.5 hover:border-[var(--muted)] hover:shadow-[var(--shadow)] active:scale-[0.98] animate-rise"
                   style={{ animationDelay: `${0.1 + i * 0.06}s` }}
                 >
                   <div className="font-heading text-[13.5px] font-semibold text-[var(--text)] mb-1">
@@ -671,16 +813,31 @@ export default function Index() {
 
                 <div className="max-w-[86%] sm:max-w-[80%] min-w-0">
                   {m.role === "user" ? (
-                    <div className="rounded-[18px_18px_4px_18px] bg-[var(--surface2)] border border-[var(--border)] px-4.5 py-3 text-[15px] sm:text-[15.5px] leading-relaxed text-[var(--text)] shadow-sm">
+                    <div className="rounded-[18px_18px_4px_18px] bg-[var(--surface2)] border border-[var(--border)] px-[18px] py-3 text-[15px] sm:text-[15.5px] leading-relaxed text-[var(--text)] shadow-sm">
                       {m.content}
                     </div>
                   ) : (
                     <div className="space-y-4 min-w-0">
                       <div className="text-[15px] sm:text-[15.5px] leading-relaxed text-[var(--text)] space-y-3.5 min-w-0">
+                        {m.reasoning && (
+                          <details className="rounded-xl border border-[var(--border)] bg-[var(--surface2)] px-3 py-2 text-xs">
+                            <summary className="cursor-pointer select-none font-medium text-[var(--muted)] hover:text-[var(--text)]">
+                              Reasoning trace
+                            </summary>
+                            <div className="mt-2 whitespace-pre-wrap font-mono text-[11.5px] leading-relaxed text-[var(--muted)] border-t border-[var(--border)] pt-2">
+                              {m.reasoning}
+                            </div>
+                          </details>
+                        )}
+
                         <StreamingMarkdown
                           content={m.content}
                           isStreaming={isStreaming && idx === messages.length - 1}
                         />
+
+                        {m.media && m.media.length > 0 && (
+                          <MediaAttachmentGallery media={m.media} />
+                        )}
 
                         {m.isAdaptive && <AdaptiveResponseCard />}
 
@@ -740,6 +897,47 @@ export default function Index() {
                   <span className="h-1.5 w-1.5 rounded-full bg-[var(--muted)] animate-bounce-dot-3" />
                 </div>
                 <span>Generating with {activeModelObj.label}…</span>
+              </div>
+            )}
+
+            {/* Media 503 Retry / Fallback Transparency Indicator */}
+            {mediaRetryStatus && (
+              <div
+                role="status"
+                aria-live="polite"
+                className={`ml-9 flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2 text-xs shadow-sm animate-in fade-in ${
+                  mediaRetryStatus.phase === "recovered"
+                    ? "border-emerald-500/30 bg-emerald-500/5 text-emerald-700 dark:text-emerald-300"
+                    : mediaRetryStatus.phase === "degraded"
+                    ? "border-amber-500/30 bg-amber-500/5 text-amber-700 dark:text-amber-300"
+                    : "border-[var(--accent)]/30 bg-[var(--accent)]/5 text-[var(--text)]"
+                }`}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  {mediaRetryStatus.phase === "retrying" || mediaRetryStatus.phase === "fallback" ? (
+                    <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
+                  ) : mediaRetryStatus.phase === "recovered" ? (
+                    <Check className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                  ) : (
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                  )}
+                  <div className="min-w-0 truncate">
+                    <span className="font-medium">{mediaRetryStatus.message}</span>
+                    {mediaRetryStatus.fallbackModel && mediaRetryStatus.phase !== "fallback" && (
+                      <span className="ml-1.5 text-[11px] opacity-80 font-mono">
+                        ({mediaRetryStatus.fallbackModel})
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setMediaRetryStatus(null)}
+                  aria-label="Dismiss media status"
+                  className="rounded p-1 opacity-70 hover:opacity-100 hover:bg-[var(--surface2)] transition-colors shrink-0"
+                >
+                  <X className="h-3 w-3" />
+                </button>
               </div>
             )}
 
@@ -892,10 +1090,10 @@ export default function Index() {
                 <FileArchive className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
                 <span className="font-medium text-[var(--text)] truncate">{localRag.index.sourceName}</span>
                 <Badge variant="secondary" className="text-[10px] px-1.5 py-0 font-mono">
-                  {localRag.index.totalChunks} chunks
+                  {localRag.index.totalChunks} sparks
                 </Badge>
                 <span className="text-[10px] text-[var(--muted)] hidden sm:inline">
-                  (nomic-embed-text)
+                  (MCP + Gemini)
                 </span>
               </div>
               <div className="flex items-center gap-1 shrink-0">
@@ -920,6 +1118,17 @@ export default function Index() {
 
           {/* Rounded Floating Composer Box (max-w: 760px) */}
           <div
+            onDragOver={(e) => {
+              if (e.dataTransfer?.types?.includes("Files")) {
+                e.preventDefault();
+              }
+            }}
+            onDrop={async (e) => {
+              if (!e.dataTransfer?.types?.includes("Files")) return;
+              e.preventDefault();
+              const collected = await collectFilesFromDataTransfer(e.dataTransfer);
+              await handleLocalRagSelection(collected);
+            }}
             onWheel={(e) => {
               const target = e.target as HTMLElement;
               if (target.tagName !== "TEXTAREA") {
@@ -928,27 +1137,23 @@ export default function Index() {
             }}
             className="w-full rounded-2xl sm:rounded-3xl border border-[var(--border)] bg-[var(--surface)]/95 backdrop-blur-xl p-3 sm:p-4 shadow-[var(--shadow)] ring-1 ring-black/[0.04] dark:ring-white/[0.06] transition-all duration-200 focus-within:border-[var(--accent)]/50 focus-within:ring-2 focus-within:ring-[var(--accent)]/20 focus-within:shadow-xl"
           >
-            {/* Hidden File Input for Zip & Codebase Upload */}
+            {/* Hidden File & Folder Inputs for Zip, Documents & Codebase Upload */}
             <input
               ref={localFileInputRef}
               type="file"
-              accept=".zip,.txt,.md,.js,.ts,.json,.pdf,application/zip"
+              multiple
+              accept={LOCAL_RAG_INPUT_ACCEPT}
               className="hidden"
-              onChange={async (e) => {
-                const file = e.target.files?.[0];
-                if (!file) return;
-                try {
-                  await localRag.ingestFile(file);
-                  if (selectedModel !== "ollama/qwen2.5-coder:7b") {
-                    setSelectedModel("ollama/qwen2.5-coder:7b");
-                    localStorage.setItem("austech_active_model", "ollama/qwen2.5-coder:7b");
-                  }
-                } catch {
-                  // handled in hook
-                } finally {
-                  if (localFileInputRef.current) localFileInputRef.current.value = "";
-                }
-              }}
+              onChange={(e) => void handleLocalRagSelection(collectFilesFromFileList(e.target.files))}
+            />
+            <input
+              ref={localFolderInputRef}
+              type="file"
+              multiple
+              webkitdirectory=""
+              directory=""
+              className="hidden"
+              onChange={(e) => void handleLocalRagSelection(collectFilesFromFileList(e.target.files))}
             />
 
             {/* Textarea container with lower bottom text fade & blur */}
@@ -981,10 +1186,19 @@ export default function Index() {
                 <div className="relative">
                   <button
                     type="button"
-                    onClick={() => setModelDropdownOpen(!modelDropdownOpen)}
+                    onClick={() => {
+                      const nextOpen = !modelDropdownOpen;
+                      setModelDropdownOpen(nextOpen);
+                      if (nextOpen) void providerCatalog.refresh(false);
+                    }}
                     className="flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface2)] px-2.5 py-1 text-xs font-medium text-[var(--text)] transition-colors hover:bg-[var(--border)]"
                   >
                     <span>{activeModelObj.label}</span>
+                    {activeModelObj.isLocal && (
+                      <span className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.2 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+                        Local (Ollama)
+                      </span>
+                    )}
                     <ChevronDown className="h-3 w-3 text-[var(--muted)]" />
                   </button>
 
@@ -994,18 +1208,19 @@ export default function Index() {
                         className="fixed inset-0 z-40"
                         onClick={() => setModelDropdownOpen(false)}
                       />
-                      <div className="absolute bottom-full left-0 z-50 mb-2 w-72 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1.5 shadow-[var(--shadow)] animate-in fade-in zoom-in-95">
-                        <div className="px-2 py-1 text-[11px] font-semibold text-[var(--muted)] uppercase">
-                          Select Model
-                        </div>
-                        <div className="max-h-60 overflow-y-auto space-y-0.5">
-                          {MODELS.map((m) => (
+                      <div className="absolute bottom-full left-0 z-50 mb-2 w-80 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1.5 shadow-[var(--shadow)] animate-in fade-in zoom-in-95">
+                        <div className="max-h-72 overflow-y-auto space-y-1">
+                          <div className="px-2 py-1 text-[10px] font-semibold text-[var(--muted)] uppercase tracking-wider">
+                            Hybrid & Cloud Providers
+                          </div>
+                          {providerCatalog.cloudModels.map((m) => (
                             <button
                               key={m.id}
                               type="button"
                               onClick={() => {
                                 setSelectedModel(m.id);
                                 localStorage.setItem("austech_active_model", m.id);
+                                window.dispatchEvent(new Event("austech_model_change"));
                                 setModelDropdownOpen(false);
                               }}
                               className={`flex w-full flex-col text-left rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
@@ -1014,15 +1229,78 @@ export default function Index() {
                                   : "text-[var(--text)] hover:bg-[var(--surface2)]"
                               }`}
                             >
-                              <div className="flex items-center justify-between">
-                                <span className="font-medium">{m.label}</span>
-                                <span className="text-[10px] text-[var(--muted)]">{m.provider}</span>
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-medium truncate">{m.label}</span>
+                                <span className="text-[10px] text-[var(--muted)] shrink-0">{m.provider}</span>
                               </div>
                               <span className="text-[11px] text-[var(--muted)] truncate mt-0.5">
                                 {m.desc}
                               </span>
                             </button>
                           ))}
+
+                          <div className="mt-1 border-t border-[var(--border)] pt-1.5">
+                            <div className="flex items-center justify-between px-2 py-1">
+                              <span className="text-[10px] font-semibold text-[var(--muted)] uppercase tracking-wider">
+                                Local (Ollama)
+                              </span>
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setModelDropdownOpen(false);
+                                    setOllamaDiagnosticsOpen(true);
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-[var(--muted)] hover:bg-[var(--surface2)] hover:text-[var(--text)]"
+                                  title="Check Ollama connectivity & /api/tags"
+                                >
+                                  <Activity className="h-2.5 w-2.5 text-[var(--accent)]" />
+                                  <span>Diagnostics</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void providerCatalog.refresh(true);
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-[var(--muted)] hover:bg-[var(--surface2)] hover:text-[var(--text)]"
+                                  title="Refresh local Ollama models (/api/tags)"
+                                >
+                                  <RefreshCw className={`h-2.5 w-2.5 ${providerCatalog.loadingOllama ? "animate-spin" : ""}`} />
+                                  <span>{providerCatalog.ollamaOnline ? "Online" : "Offline"}</span>
+                                </button>
+                              </div>
+                            </div>
+
+                            {providerCatalog.localModels.map((m) => (
+                              <button
+                                key={m.id}
+                                type="button"
+                                onClick={() => {
+                                  setSelectedModel(m.id);
+                                  localStorage.setItem("austech_active_model", m.id);
+                                  window.dispatchEvent(new Event("austech_model_change"));
+                                  setModelDropdownOpen(false);
+                                }}
+                                className={`flex w-full flex-col text-left rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
+                                  selectedModel === m.id
+                                    ? "bg-[var(--surface2)] font-semibold text-[var(--text)]"
+                                    : "text-[var(--text)] hover:bg-[var(--surface2)]"
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-medium truncate">{m.label}</span>
+                                  <span className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.2 text-[10px] font-medium text-emerald-600 dark:text-emerald-400 shrink-0">
+                                    Local (Ollama)
+                                  </span>
+                                </div>
+                                <span className="text-[11px] text-[var(--muted)] truncate mt-0.5">
+                                  {m.desc}
+                                </span>
+                              </button>
+                            ))}
+                          </div>
                         </div>
                       </div>
                     </>
@@ -1039,11 +1317,11 @@ export default function Index() {
                       ? "border-[var(--accent)]/40 bg-[var(--accent)]/10 text-[var(--accent)] hover:bg-[var(--accent)]/20"
                       : "border-[var(--border)] bg-[var(--surface2)] text-[var(--text)] hover:bg-[var(--border)]"
                   }`}
-                  title="Upload .zip codebase or documents for client-side Ollama RAG"
+                  title="Upload .zip codebase or documents to MCP Working Sparks"
                 >
                   <FileArchive className="h-3.5 w-3.5 text-[var(--accent)]" />
                   <span className="hidden sm:inline">
-                    {localRag.index ? "Codebase Active" : "Upload Zip / Code"}
+                    {localRag.index ? "Sparks Active" : "Upload Zip / Code"}
                   </span>
                   <span className="sm:hidden">Zip</span>
                   {localRag.index && (
@@ -1051,6 +1329,19 @@ export default function Index() {
                       {localRag.index.totalChunks}
                     </span>
                   )}
+                </button>
+
+                {/* Folder Upload Button */}
+                <button
+                  type="button"
+                  onClick={() => localFolderInputRef.current?.click()}
+                  disabled={localRag.isBusy}
+                  className="flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface2)] px-2 py-1 text-xs font-medium text-[var(--text)] transition-colors hover:bg-[var(--border)]"
+                  title="Upload a folder to MCP Working Sparks"
+                  aria-label="Upload folder"
+                >
+                  <FolderUp className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  <span className="hidden sm:inline">Folder</span>
                 </button>
 
                 {/* Knowledge Base Attachment Trigger */}
@@ -1130,7 +1421,7 @@ export default function Index() {
 
           {/* Footer Hint */}
           <div className="mt-2 text-[11.5px] text-[var(--muted)] text-center select-none">
-            Auto · Qwen 2.5 Coder (Local RAG) · GPT · Claude · Gemini · DeepSeek
+            Auto · Gemini 4 Hydrogen · Big Pickle · Local (Ollama) · Cloud Models
           </div>
         </div>
       </div>
@@ -1141,10 +1432,10 @@ export default function Index() {
           <DialogHeader className="p-5 pb-3 border-b border-[var(--border)]">
             <DialogTitle className="font-heading text-base font-bold text-[var(--text)] flex items-center gap-2">
               <FileArchive className="h-4 w-4 text-[var(--accent)]" />
-              Indexed Chunks: {localRag.index?.sourceName}
+              MCP Working Sparks: {localRag.index?.sourceName}
             </DialogTitle>
             <DialogDescription className="text-xs text-[var(--muted)]">
-              {localRag.index?.totalChunks || 0} chunks embedded via <code className="font-mono text-[var(--text)]">nomic-embed-text:latest</code>.
+              {localRag.index?.totalChunks || 0} chunks indexed in <code className="font-mono text-[var(--text)]">LocalFileServer MCP</code> for Gemini inference.
             </DialogDescription>
           </DialogHeader>
 
@@ -1171,6 +1462,28 @@ export default function Index() {
               ))}
             </div>
           </ScrollArea>
+        </DialogContent>
+      </Dialog>
+
+      {/* Ollama Daemon Connectivity & /api/tags Diagnostics Dialog */}
+      <Dialog open={ollamaDiagnosticsOpen} onOpenChange={setOllamaDiagnosticsOpen}>
+        <DialogContent className="max-w-2xl max-h-[85vh] overflow-y-auto bg-[var(--surface)] border-[var(--border)]">
+          <DialogHeader>
+            <DialogTitle className="font-heading text-base font-bold text-[var(--text)] flex items-center gap-2">
+              <Activity className="h-4 w-4 text-[var(--accent)]" />
+              Ollama Connectivity & Local Model Diagnostics
+            </DialogTitle>
+            <DialogDescription className="text-xs text-[var(--muted)]">
+              Live check against <code className="font-mono text-[var(--text)]">OLLAMA_BASE_URL</code> and{" "}
+              <code className="font-mono text-[var(--text)]">/api/tags</code>.
+            </DialogDescription>
+          </DialogHeader>
+          <OllamaDiagnostics
+            compact
+            onDiagnosticsUpdate={() => {
+              void providerCatalog.refresh(false);
+            }}
+          />
         </DialogContent>
       </Dialog>
     </div>
