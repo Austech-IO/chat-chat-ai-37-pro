@@ -1,6 +1,8 @@
 export type MediaType = "image" | "video";
 export type MediaSource = "mcp" | "generated" | "web";
 
+export type ImageAspectRatio = "1:1" | "16:9" | "9:16" | "4:3" | "3:4";
+
 export interface MediaAttachment {
   type: MediaType;
   url: string;
@@ -8,9 +10,17 @@ export interface MediaAttachment {
   source: MediaSource;
   thumbnailUrl?: string;
   mimeType?: string;
+  prompt?: string;
+  revisedPrompt?: string;
+  aspectRatio?: ImageAspectRatio;
 }
 
-export type MediaRetryPhase = "retrying" | "fallback" | "recovered" | "degraded";
+export type MediaRetryPhase =
+  | "generating"
+  | "retrying"
+  | "fallback"
+  | "recovered"
+  | "degraded";
 
 export interface MediaStatusEvent {
   phase: MediaRetryPhase;
@@ -23,6 +33,67 @@ export interface MediaStatusEvent {
   statusCode?: number;
   preservedTier1Count?: number;
   message: string;
+}
+
+export function isExplicitImageGenerationPrompt(query: string): boolean {
+  const trimmed = query.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  const explicitPhrase =
+    /\b(?:generate|create|draw|paint|sketch|render|design|illustrate|make)\s+(?:me\s+)?(?:an?\s+|the\s+)?(?:[a-z0-9-]+\s+){0,3}(?:image|picture|photo|photograph|illustration|drawing|painting|artwork|logo|icon|wallpaper|banner|avatar|portrait|poster|sticker|thumbnail|concept art)\b/i.test(
+      trimmed
+    ) || /^(?:draw|paint|sketch)\s+(?:me\s+)?(?:an?|the)\s+/i.test(trimmed);
+  const hasVerbAndNoun =
+    /\b(?:generate|create|draw|paint|sketch|render|design|illustrate|make|produce|visualize)\b/i.test(
+      trimmed
+    ) &&
+    /\b(?:image|images|picture|pictures|pic|pics|photo|photograph|illustration|drawing|painting|artwork|art|logo|icon|wallpaper|banner|avatar|portrait|poster|sticker|thumbnail|concept art|diagram)\b/i.test(
+      trimmed
+    );
+  const looksLikeCodeOnly =
+    /\b(?:unit test|tests|component|function|class|api|endpoint|sql|schema|migration|script|json|yaml|markdown table|mermaid|ascii)\b/i.test(
+      lower
+    ) && !explicitPhrase;
+
+  return (explicitPhrase || hasVerbAndNoun) && !looksLikeCodeOnly;
+}
+
+export function extractMarkdownImages(markdown: string): MediaAttachment[] {
+  if (!markdown) return [];
+  const results: MediaAttachment[] = [];
+  const seen = new Set<string>();
+  const regex = /!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
+  let match: RegExpExecArray | null;
+
+  while ((match = regex.exec(markdown)) !== null) {
+    const rawAlt = (match[1] || "").trim();
+    const rawUrl = (match[2] || "").trim();
+    const lowerUrl = rawUrl.toLowerCase();
+    if (
+      !rawUrl.startsWith("/") &&
+      !lowerUrl.startsWith("https://") &&
+      !lowerUrl.startsWith("http://") &&
+      !lowerUrl.startsWith("data:image/")
+    ) {
+      continue;
+    }
+    if (seen.has(rawUrl)) continue;
+    seen.add(rawUrl);
+
+    results.push({
+      type: "image",
+      url: rawUrl,
+      title: rawAlt || "Generated Image",
+      source: rawUrl.startsWith("/api/mcp/")
+        ? "mcp"
+        : rawUrl.startsWith("/api/media/generated/") || lowerUrl.startsWith("data:image/")
+        ? "generated"
+        : "web",
+      prompt: rawAlt || undefined,
+    });
+  }
+
+  return results;
 }
 
 export function getMediaSourceLabel(source: MediaSource): string {

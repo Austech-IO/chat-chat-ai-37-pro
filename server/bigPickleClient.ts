@@ -1,9 +1,12 @@
 import type { HybridConversationMessage } from "./geminiClient";
 import { getBigPickleConfig, resolveBigPickleWireModel } from "./providerConfig";
 import {
+  createToolCallStreamFilter,
   dispatchMediaToolCall,
+  interceptRawImageToolCall,
   normalizeMediaList,
   type MediaAttachment,
+  type MediaStatusEvent,
 } from "./mediaTools";
 
 export class BigPickleProviderError extends Error {
@@ -71,8 +74,11 @@ const OPENAI_MEDIA_TOOLS = [
         type: "object",
         properties: {
           prompt: { type: "string" },
+          aspect_ratio: {
+            type: "string",
+            enum: ["1:1", "16:9", "9:16", "4:3", "3:4"],
+          },
           title: { type: "string" },
-          aspectRatio: { type: "string" },
         },
         required: ["prompt"],
       },
@@ -124,6 +130,7 @@ export async function streamBigPickleChatCompletions(opts: {
   maxRetries?: number;
   onChunk: (token: string) => void;
   onReasoning?: (delta: string) => void;
+  onMediaStatus?: (status: MediaStatusEvent) => void;
   fetchImpl?: typeof fetch;
 }): Promise<{
   text: string;
@@ -243,9 +250,14 @@ export async function streamBigPickleChatCompletions(opts: {
     );
   }
 
-  let fullText = "";
+  let rawFullText = "";
+  let streamedSafeText = "";
   let fullReasoning = "";
   const toolCalls: Array<{ name: string; arguments: string }> = [];
+  const streamFilter = createToolCallStreamFilter((safeChunk) => {
+    streamedSafeText += safeChunk;
+    opts.onChunk(safeChunk);
+  });
 
   const contentType = resp.headers.get("content-type") || "";
   if (contentType.includes("application/json")) {
@@ -268,8 +280,8 @@ export async function streamBigPickleChatCompletions(opts: {
       opts.onReasoning?.(reasoning);
     }
     if (msg?.content) {
-      fullText = msg.content;
-      opts.onChunk(msg.content);
+      rawFullText = msg.content;
+      streamFilter.push(msg.content);
     }
     for (const tc of msg?.tool_calls || []) {
       if (tc.function?.name) {
@@ -316,8 +328,8 @@ export async function streamBigPickleChatCompletions(opts: {
           opts.onReasoning?.(rDelta);
         }
         if (delta.content) {
-          fullText += delta.content;
-          opts.onChunk(delta.content);
+          rawFullText += delta.content;
+          streamFilter.push(delta.content);
         }
         for (const tc of delta.tool_calls || []) {
           const idx = tc.index ?? toolCalls.length;
@@ -349,7 +361,10 @@ export async function streamBigPickleChatCompletions(opts: {
     }
   }
 
-  const collectedMedia: MediaAttachment[] = [];
+  streamFilter.flush();
+
+  const intercepted = interceptRawImageToolCall(rawFullText);
+  const parsedToolCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
   for (const tc of toolCalls) {
     if (!tc.name) continue;
     let parsedArgs: Record<string, unknown> = {};
@@ -358,24 +373,56 @@ export async function streamBigPickleChatCompletions(opts: {
     } catch {
       parsedArgs = {};
     }
+    parsedToolCalls.push({ name: tc.name, args: parsedArgs });
+  }
+  for (const rawTc of intercepted.toolCalls) {
+    parsedToolCalls.push({
+      name: "generate_image",
+      args: {
+        prompt: rawTc.prompt,
+        aspect_ratio: rawTc.aspect_ratio,
+        title: rawTc.title,
+      },
+    });
+  }
+
+  const collectedMedia: MediaAttachment[] = [];
+  let toolFailureMessage: string | null = null;
+  for (const tc of parsedToolCalls) {
     try {
       const result = await dispatchMediaToolCall({
         name: tc.name,
-        args: parsedArgs,
+        args: tc.args,
         workspaceId: opts.workspaceId || "default",
+        onStatus: opts.onMediaStatus,
       });
       collectedMedia.push(...result);
-    } catch {
-      // Skip non-fatal tool errors cleanly
+    } catch (toolErr) {
+      toolFailureMessage =
+        toolErr instanceof Error ? toolErr.message : "Image generation failed.";
     }
   }
 
+  const normalizedMedia = normalizeMediaList(
+    collectedMedia as unknown as Array<Record<string, unknown>>
+  );
+
+  let finalText = intercepted.toolCalls.length > 0 ? intercepted.cleanedText : streamedSafeText;
+  if (!finalText.trim() && normalizedMedia.length > 0) {
+    const firstImage = normalizedMedia.find((m) => m.type === "image");
+    finalText = firstImage
+      ? `Generated image for: "${firstImage.prompt || firstImage.title}".`
+      : "Attached workspace media.";
+    opts.onChunk(finalText);
+  } else if (!finalText.trim() && toolFailureMessage) {
+    finalText = `Unable to generate image: ${toolFailureMessage}`;
+    opts.onChunk(finalText);
+  }
+
   return {
-    text: fullText,
+    text: finalText,
     reasoningContent: fullReasoning.trim() || null,
-    media: normalizeMediaList(
-      collectedMedia as unknown as Array<Record<string, unknown>>
-    ),
+    media: normalizedMedia,
     model: wireModel,
   };
 }

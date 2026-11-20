@@ -1,3 +1,4 @@
+import type { GoogleGenAI } from "@google/genai";
 import type { HybridConversationMessage } from "./geminiClient";
 import {
   buildOllamaModelDescriptor,
@@ -9,9 +10,12 @@ import {
   type LocalOllamaModelDescriptor,
 } from "./providerConfig";
 import {
+  createToolCallStreamFilter,
   dispatchMediaToolCall,
+  interceptRawImageToolCall,
   normalizeMediaList,
   type MediaAttachment,
+  type MediaStatusEvent,
 } from "./mediaTools";
 
 export class OllamaProviderError extends Error {
@@ -111,8 +115,11 @@ const OLLAMA_MEDIA_TOOLS = [
         type: "object",
         properties: {
           prompt: { type: "string" },
+          aspect_ratio: {
+            type: "string",
+            enum: ["1:1", "16:9", "9:16", "4:3", "3:4"],
+          },
           title: { type: "string" },
-          aspectRatio: { type: "string" },
         },
         required: ["prompt"],
       },
@@ -329,6 +336,8 @@ export async function streamOllamaChat(opts: {
   timeoutMs?: number;
   onChunk: (token: string) => void;
   onReasoning?: (delta: string) => void;
+  onMediaStatus?: (status: MediaStatusEvent) => void;
+  aiClient?: GoogleGenAI;
   fetchImpl?: typeof fetch;
 }): Promise<{
   text: string;
@@ -394,9 +403,14 @@ export async function streamOllamaChat(opts: {
       throw new OllamaProviderError(msg, { status: resp.status });
     }
 
-    let fullText = "";
+    let rawFullText = "";
+    let streamedSafeText = "";
     let fullReasoning = "";
     const toolCalls: Array<{ name: string; arguments: Record<string, unknown> }> = [];
+    const streamFilter = createToolCallStreamFilter((safeChunk) => {
+      streamedSafeText += safeChunk;
+      opts.onChunk(safeChunk);
+    });
 
     const handleChunkObj = (parsed: {
       error?: string;
@@ -421,8 +435,8 @@ export async function streamOllamaChat(opts: {
         opts.onReasoning?.(rDelta);
       }
       if (msg.content) {
-        fullText += msg.content;
-        opts.onChunk(msg.content);
+        rawFullText += msg.content;
+        streamFilter.push(msg.content);
       }
       for (const tc of msg.tool_calls || []) {
         const fnName = tc.function?.name?.trim();
@@ -482,26 +496,59 @@ export async function streamOllamaChat(opts: {
       handleChunkObj(json);
     }
 
+    streamFilter.flush();
+
+    const intercepted = interceptRawImageToolCall(rawFullText);
+    const allToolCalls: Array<{ name: string; arguments: Record<string, unknown> }> = [
+      ...toolCalls,
+      ...intercepted.toolCalls.map((tc) => ({
+        name: "generate_image",
+        arguments: {
+          prompt: tc.prompt,
+          aspect_ratio: tc.aspect_ratio,
+          title: tc.title,
+        },
+      })),
+    ];
+
     const collectedMedia: MediaAttachment[] = [];
-    for (const tc of toolCalls) {
+    let toolFailureMessage: string | null = null;
+    for (const tc of allToolCalls) {
       try {
         const items = await dispatchMediaToolCall({
           name: tc.name,
           args: tc.arguments,
           workspaceId: opts.workspaceId || "default",
+          aiClient: opts.aiClient,
+          onStatus: opts.onMediaStatus,
         });
         collectedMedia.push(...items);
-      } catch {
-        // Ignore non-fatal tool errors cleanly
+      } catch (toolErr) {
+        toolFailureMessage =
+          toolErr instanceof Error ? toolErr.message : "Image generation failed.";
       }
     }
 
+    const normalizedMedia = normalizeMediaList(
+      collectedMedia as unknown as Array<Record<string, unknown>>
+    );
+
+    let finalText = intercepted.toolCalls.length > 0 ? intercepted.cleanedText : streamedSafeText;
+    if (!finalText.trim() && normalizedMedia.length > 0) {
+      const firstImage = normalizedMedia.find((m) => m.type === "image");
+      finalText = firstImage
+        ? `Generated image for: "${firstImage.prompt || firstImage.title}".`
+        : "Attached workspace media.";
+      opts.onChunk(finalText);
+    } else if (!finalText.trim() && toolFailureMessage) {
+      finalText = `Unable to generate image: ${toolFailureMessage}`;
+      opts.onChunk(finalText);
+    }
+
     return {
-      text: fullText,
+      text: finalText,
       reasoningContent: fullReasoning.trim() || null,
-      media: normalizeMediaList(
-        collectedMedia as unknown as Array<Record<string, unknown>>
-      ),
+      media: normalizedMedia,
       model: wireModel,
     };
   } catch (err) {

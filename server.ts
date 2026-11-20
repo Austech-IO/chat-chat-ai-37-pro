@@ -27,7 +27,13 @@ import {
   type McpChunkRecord,
 } from "./server/mcpFileStore";
 import {
+  GEMINI_IMAGE_MODEL,
+  ImageGenerationApiError,
+  SUPPORTED_IMAGE_ASPECT_RATIOS,
+  detectImageGenerationIntent,
+  generateImageAsset,
   getGeneratedMedia,
+  isValidImageAspectRatio,
   normalizeMediaList,
   resolveTieredMediaForQuery,
   type MediaAttachment,
@@ -129,6 +135,7 @@ export interface CreateAppServerOptions {
   attachVite?: boolean;
   streamHybridRunner?: typeof streamGeminiHybridResponse;
   mediaResolver?: typeof resolveTieredMediaForQuery;
+  imageGenerator?: typeof generateImageAsset;
   bigPickleRunner?: typeof streamBigPickleChatCompletions;
   ollamaRunner?: typeof streamOllamaChat;
   ollamaTagsLister?: typeof listOllamaModels;
@@ -139,6 +146,7 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
   const attachVite = options.attachVite ?? true;
   const runStreamHybrid = options.streamHybridRunner ?? streamGeminiHybridResponse;
   const resolveMedia = options.mediaResolver ?? resolveTieredMediaForQuery;
+  const generateImage = options.imageGenerator ?? generateImageAsset;
   const runBigPickle = options.bigPickleRunner ?? streamBigPickleChatCompletions;
   const runOllama = options.ollamaRunner ?? streamOllamaChat;
   const listOllamaTags = options.ollamaTagsLister ?? listOllamaModels;
@@ -406,6 +414,85 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
     res.send(entry.buffer);
   });
 
+  // Dedicated Backend Image Generation Endpoint
+  app.post("/api/images/generate", async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        prompt?: unknown;
+        aspect_ratio?: unknown;
+        aspectRatio?: unknown;
+        title?: unknown;
+      };
+
+      const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+      if (!prompt) {
+        res.status(400).json({
+          error: {
+            code: "IMAGE_PROMPT_REQUIRED",
+            title: "Prompt Required",
+            message: "Request body must include a non-empty 'prompt' string.",
+          },
+        });
+        return;
+      }
+
+      const rawAspect = body.aspect_ratio ?? body.aspectRatio;
+      if (rawAspect !== undefined && rawAspect !== null && String(rawAspect).trim() !== "") {
+        const cleanAspect = String(rawAspect).trim();
+        if (!isValidImageAspectRatio(cleanAspect)) {
+          res.status(400).json({
+            error: {
+              code: "INVALID_ASPECT_RATIO",
+              title: "Invalid Aspect Ratio",
+              message: `Unsupported aspect_ratio '${cleanAspect}'. Supported values: ${SUPPORTED_IMAGE_ASPECT_RATIOS.join(", ")}.`,
+            },
+          });
+          return;
+        }
+      }
+
+      const abortController = new AbortController();
+      res.on("close", () => {
+        if (!res.writableEnded) {
+          abortController.abort();
+        }
+      });
+
+      const result = await generateImage({
+        prompt,
+        title: typeof body.title === "string" ? body.title : undefined,
+        aspect_ratio: typeof rawAspect === "string" ? rawAspect.trim() : undefined,
+        retryOptions: { signal: abortController.signal },
+      });
+
+      res.json({
+        imageUrl: result.imageUrl,
+        mimeType: result.mimeType,
+        revisedPrompt: result.revisedPrompt,
+        media: result.media,
+      });
+    } catch (err) {
+      if (err instanceof ImageGenerationApiError) {
+        res.status(err.status).json({
+          error: {
+            code: err.code,
+            title: err.title,
+            message: err.message,
+          },
+        });
+        return;
+      }
+      const info = classifyGeminiError(err);
+      res.status(info.status).json({
+        error: {
+          code: info.code,
+          title: info.title,
+          message: info.message,
+        },
+      });
+    }
+  });
+
   // MCP Tool: read_folder_structure(path)
   app.post("/api/mcp/tools/read_folder_structure", (req: Request, res: Response) => {
     try {
@@ -619,23 +706,80 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
     const queuedMediaStatuses: MediaStatusEvent[] = [];
     let sseStreamOpen = false;
 
-    // Start tiered media tool routing concurrently when Gemini or custom mediaResolver is active
-    const mediaPromise: Promise<MediaAttachment[]> = resolveMedia({
-      query,
-      workspaceId,
-      signal: abortController.signal,
-      onStatus: (evt) => {
-        mediaStatusEvents.push(evt);
-        if (body.stream === false || abortController.signal.aborted || res.writableEnded) {
-          return;
-        }
-        if (sseStreamOpen) {
-          res.write(`event: media_status\ndata: ${JSON.stringify(evt)}\n\n`);
-        } else {
-          queuedMediaStatuses.push(evt);
-        }
-      },
-    }).catch(() => []);
+    const emitMediaStatus = (evt: MediaStatusEvent) => {
+      mediaStatusEvents.push(evt);
+      if (body.stream === false || abortController.signal.aborted || res.writableEnded) {
+        return;
+      }
+      if (sseStreamOpen) {
+        res.write(`event: media_status\ndata: ${JSON.stringify(evt)}\n\n`);
+      } else {
+        queuedMediaStatuses.push(evt);
+      }
+    };
+
+    const imageIntent = detectImageGenerationIntent(query);
+    const shouldPreRouteImage =
+      !options.mediaResolver &&
+      imageIntent.isImageIntent &&
+      (Boolean(options.imageGenerator) || isGeminiConfigured());
+
+    let preRouteErrorMessage: string | null = null;
+
+    // Start tiered media tool routing (or direct Tier 2 image generation on explicit image intent)
+    const mediaPromise: Promise<MediaAttachment[]> = shouldPreRouteImage
+      ? generateImage({
+          prompt: imageIntent.prompt,
+          aspect_ratio: imageIntent.aspectRatio,
+          retryOptions: { signal: abortController.signal },
+          onStatus: emitMediaStatus,
+        })
+          .then((resPayload) => [resPayload.media])
+          .catch((imgErr) => {
+            preRouteErrorMessage =
+              imgErr instanceof Error ? imgErr.message : "Image generation failed.";
+            emitMediaStatus({
+              phase: "degraded",
+              stage: "generate_image",
+              model: GEMINI_IMAGE_MODEL,
+              statusCode:
+                imgErr instanceof ImageGenerationApiError ? imgErr.status : undefined,
+              message: preRouteErrorMessage,
+            });
+            return [];
+          })
+      : resolveMedia({
+          query,
+          workspaceId,
+          signal: abortController.signal,
+          onStatus: emitMediaStatus,
+        }).catch(() => []);
+
+    const handleExplicitImageTurnText = async (opts: {
+      onChunk: (token: string) => void;
+    }): Promise<{
+      text: string;
+      media: MediaAttachment[];
+    } | null> => {
+      if (!targetIsOllama || options.ollamaRunner || !imageIntent.isImageIntent) {
+        return null;
+      }
+      const resolved = await mediaPromise;
+      if (resolved.length > 0) {
+        const img = resolved[0];
+        const msg =
+          img.revisedPrompt && img.revisedPrompt !== img.prompt
+            ? `Generated image for: "${img.prompt || imageIntent.prompt}".\n\n${img.revisedPrompt}`
+            : `Generated image for: "${img.prompt || imageIntent.prompt}".`;
+        opts.onChunk(msg);
+        return { text: msg, media: resolved };
+      }
+      const notice =
+        preRouteErrorMessage ||
+        "Image generation requires a configured GEMINI_API_KEY on the server so Austech AI can route your request from the local model to Gemini image generation.";
+      opts.onChunk(notice);
+      return { text: notice, media: [] };
+    };
 
     if (body.stream === false) {
       try {
@@ -648,23 +792,36 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
         let fallbackUsed = false;
 
         if (targetIsOllama) {
-          const ollamaRes = await runOllama({
-            query,
-            history,
-            systemInstruction,
-            model: body.model,
-            workspaceId,
-            signal: abortController.signal,
+          const directImageTurn = await handleExplicitImageTurnText({
             onChunk: (token) => {
               fullText += token;
             },
-            onReasoning: () => {},
           });
-          reasoningContent = ollamaRes.reasoningContent;
-          providerMedia = ollamaRes.media;
-          usedModel = ollamaRes.model;
-          usedProvider = "ollama";
-          isLocal = true;
+          if (directImageTurn) {
+            providerMedia = directImageTurn.media;
+            usedModel = GEMINI_IMAGE_MODEL;
+            usedProvider = "google";
+            isLocal = false;
+          } else {
+            const ollamaRes = await runOllama({
+              query,
+              history,
+              systemInstruction,
+              model: body.model,
+              workspaceId,
+              signal: abortController.signal,
+              onChunk: (token) => {
+                fullText += token;
+              },
+              onReasoning: () => {},
+              onMediaStatus: emitMediaStatus,
+            });
+            reasoningContent = ollamaRes.reasoningContent;
+            providerMedia = ollamaRes.media;
+            usedModel = ollamaRes.model;
+            usedProvider = "ollama";
+            isLocal = true;
+          }
         } else if (targetIsBigPickle) {
           try {
             const bpResult = await runBigPickle({
@@ -678,6 +835,7 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
                 fullText += token;
               },
               onReasoning: () => {},
+              onMediaStatus: emitMediaStatus,
             });
             reasoningContent = bpResult.reasoningContent;
             providerMedia = bpResult.media;
@@ -852,16 +1010,7 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
       let providerMedia: MediaAttachment[] = [];
 
       if (targetIsOllama) {
-        const ollamaRes = await runOllama({
-          query,
-          history,
-          systemInstruction,
-          model: body.model,
-          workspaceId,
-          signal: abortController.signal,
-          onReasoning: (delta) => {
-            res.write(`event: reasoning\ndata: ${JSON.stringify({ delta })}\n\n`);
-          },
+        const directImageTurn = await handleExplicitImageTurnText({
           onChunk: (token) => {
             res.write(
               `data: ${JSON.stringify({
@@ -870,7 +1019,30 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
             );
           },
         });
-        providerMedia = ollamaRes.media;
+        if (directImageTurn) {
+          providerMedia = directImageTurn.media;
+        } else {
+          const ollamaRes = await runOllama({
+            query,
+            history,
+            systemInstruction,
+            model: body.model,
+            workspaceId,
+            signal: abortController.signal,
+            onMediaStatus: emitMediaStatus,
+            onReasoning: (delta) => {
+              res.write(`event: reasoning\ndata: ${JSON.stringify({ delta })}\n\n`);
+            },
+            onChunk: (token) => {
+              res.write(
+                `data: ${JSON.stringify({
+                  choices: [{ delta: { content: token } }],
+                })}\n\n`
+              );
+            },
+          });
+          providerMedia = ollamaRes.media;
+        }
       } else if (targetIsBigPickle) {
         try {
           const bpRes = await runBigPickle({
@@ -880,6 +1052,7 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
             model: body.model,
             workspaceId,
             signal: abortController.signal,
+            onMediaStatus: emitMediaStatus,
             onReasoning: (delta) => {
               res.write(`event: reasoning\ndata: ${JSON.stringify({ delta })}\n\n`);
             },

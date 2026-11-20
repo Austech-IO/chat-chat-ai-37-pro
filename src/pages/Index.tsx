@@ -45,7 +45,12 @@ import {
   type CollectedFile,
 } from "@/lib/uploadTraversal";
 import type { ChatContext } from "@/features/memory/types";
-import type { MediaAttachment, MediaStatusEvent } from "@/types/media";
+import {
+  extractMarkdownImages,
+  isExplicitImageGenerationPrompt,
+  type MediaAttachment,
+  type MediaStatusEvent,
+} from "@/types/media";
 
 type Role = "user" | "assistant";
 type Msg = {
@@ -112,6 +117,11 @@ export default function Index() {
   const [ollamaDiagnosticsOpen, setOllamaDiagnosticsOpen] = useState(false);
   const [sendPulsing, setSendPulsing] = useState(false);
   const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
+  const [pendingImagePrompt, setPendingImagePrompt] = useState<string | null>(null);
+  const [regeneratingTarget, setRegeneratingTarget] = useState<{
+    msgIdx: number;
+    mediaIdx: number;
+  } | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -314,6 +324,77 @@ export default function Index() {
     }
   };
 
+  const handleRegenerateMedia = async (
+    msgIdx: number,
+    mediaIdx: number,
+    item: MediaAttachment
+  ) => {
+    const prompt = (item.prompt || item.revisedPrompt || item.title || "").trim();
+    if (!prompt || regeneratingTarget) return;
+
+    setRegeneratingTarget({ msgIdx, mediaIdx });
+    try {
+      const resp = await fetch("/api/images/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          prompt,
+          aspect_ratio: item.aspectRatio || "1:1",
+          title: item.title,
+        }),
+      });
+
+      const payload = (await resp.json().catch(() => ({}))) as {
+        imageUrl?: string;
+        mimeType?: string;
+        revisedPrompt?: string;
+        media?: MediaAttachment;
+        error?: { title?: string; message?: string };
+      };
+
+      if (!resp.ok || !payload.imageUrl) {
+        toast({
+          title: payload.error?.title || "Image Regeneration Failed",
+          description:
+            payload.error?.message || `Unable to regenerate image (HTTP ${resp.status}).`,
+          variant: "destructive",
+        });
+        return;
+      }
+
+      const updatedItem: MediaAttachment = payload.media ?? {
+        type: "image",
+        url: payload.imageUrl,
+        title: item.title,
+        source: "generated",
+        mimeType: payload.mimeType || item.mimeType || "image/png",
+        prompt,
+        revisedPrompt: payload.revisedPrompt || prompt,
+        aspectRatio: item.aspectRatio || "1:1",
+      };
+
+      setMessages((prev) =>
+        prev.map((m, idx) => {
+          if (idx !== msgIdx) return m;
+          const baseList = m.media && m.media.length > 0 ? m.media : extractMarkdownImages(m.content);
+          const nextMedia = baseList.map((existing, mIdx) =>
+            mIdx === mediaIdx ? updatedItem : existing
+          );
+          return { ...m, media: nextMedia };
+        })
+      );
+      toast({ title: "Image regenerated" });
+    } catch (err) {
+      toast({
+        title: "Image Regeneration Failed",
+        description: err instanceof Error ? err.message : "Network error while regenerating image.",
+        variant: "destructive",
+      });
+    } finally {
+      setRegeneratingTarget(null);
+    }
+  };
+
   const triggerAdaptiveDemo = () => {
     const title = "Compare Qwen and Gemini UI/UX philosophy";
     convs.create(title);
@@ -358,14 +439,18 @@ export default function Index() {
     const isAdaptiveQuery =
       text.toLowerCase().includes("compare") &&
       (text.toLowerCase().includes("qwen") || text.toLowerCase().includes("gemini"));
+    const explicitImagePrompt = isExplicitImageGenerationPrompt(text);
     isAdaptiveQueryRef.current = isAdaptiveQuery;
     assistantContextRef.current = null;
     assistantMediaRef.current = [];
     assistantReasoningRef.current = "";
+    setPendingImagePrompt(explicitImagePrompt ? text : null);
 
     const userMsg: Msg = { role: "user", content: text };
     const next = [...messages, userMsg];
-    setMessages(next);
+    setMessages(
+      explicitImagePrompt ? [...next, { role: "assistant", content: "" }] : next
+    );
     setInput("");
     if (textareaRef.current) {
       textareaRef.current.style.height = "auto";
@@ -500,7 +585,8 @@ export default function Index() {
       selectedModel === "opencode/big-pickle" ||
       isTargetLocalOllama ||
       (selectedModel === "Auto" &&
-        (Boolean(localRag.index && localRag.index.chunks.length > 0) ||
+        (explicitImagePrompt ||
+          Boolean(localRag.index && localRag.index.chunks.length > 0) ||
           Boolean(localRag.hybridStatus?.online && localRag.hybridStatus?.geminiConfigured)));
 
     if (shouldUseHybridMcp) {
@@ -516,6 +602,10 @@ export default function Index() {
 
         const handleMediaStatus = (status: MediaStatusEvent) => {
           setMediaRetryStatus(status);
+          if (status.phase === "generating") {
+            setPendingImagePrompt((prev) => prev || text);
+            return;
+          }
           const toastKey = `${status.phase}:${status.stage}:${status.fallbackModel || ""}`;
           if (mediaToastKeyRef.current === toastKey && status.phase === "retrying") {
             return;
@@ -617,6 +707,7 @@ export default function Index() {
         }
       } finally {
         setIsStreaming(false);
+        setPendingImagePrompt(null);
         abortControllerRef.current = null;
         usage.refresh();
       }
@@ -835,9 +926,42 @@ export default function Index() {
                           isStreaming={isStreaming && idx === messages.length - 1}
                         />
 
-                        {m.media && m.media.length > 0 && (
-                          <MediaAttachmentGallery media={m.media} />
-                        )}
+                        {(() => {
+                          const existingMedia = m.media ?? [];
+                          const markdownImages = extractMarkdownImages(m.content);
+                          const seenUrls = new Set(existingMedia.map((item) => item.url));
+                          const mergedMedia = [
+                            ...existingMedia,
+                            ...markdownImages.filter((item) => !seenUrls.has(item.url)),
+                          ];
+                          const isLatestAssistant = idx === messages.length - 1;
+                          const isGeneratingActive =
+                            isLatestAssistant &&
+                            isStreaming &&
+                            mergedMedia.length === 0 &&
+                            (Boolean(pendingImagePrompt) ||
+                              mediaRetryStatus?.phase === "generating");
+
+                          if (mergedMedia.length === 0 && !isGeneratingActive) {
+                            return null;
+                          }
+
+                          return (
+                            <MediaAttachmentGallery
+                              media={mergedMedia}
+                              isGeneratingImage={isGeneratingActive}
+                              generatingPrompt={pendingImagePrompt || undefined}
+                              regeneratingIndex={
+                                regeneratingTarget?.msgIdx === idx
+                                  ? regeneratingTarget.mediaIdx
+                                  : null
+                              }
+                              onRegenerate={(item, mediaIdx) =>
+                                void handleRegenerateMedia(idx, mediaIdx, item)
+                              }
+                            />
+                          );
+                        })()}
 
                         {m.isAdaptive && <AdaptiveResponseCard />}
 

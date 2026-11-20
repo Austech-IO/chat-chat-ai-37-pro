@@ -150,4 +150,62 @@ describe("Rich Media Streaming & Inline Chat Gallery UI", () => {
     expect(links[0]).toHaveAttribute("href", "https://broken.example.com/missing.jpg");
     expect(links[1]).toHaveAttribute("href", "https://broken.example.com/video.mp4");
   });
+
+  it("renders 'Generating image...' shimmer skeleton and Download, Copy Prompt, and Regenerate image card actions", async () => {
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: writeTextMock },
+    });
+
+    const { rerender } = render(
+      <MediaAttachmentGallery
+        media={[]}
+        isGeneratingImage={true}
+        generatingPrompt="Cyberpunk glassmorphism dashboard"
+      />
+    );
+
+    expect(screen.getByTestId("image-generation-skeleton")).toBeInTheDocument();
+    expect(screen.getByText("Generating image...")).toBeInTheDocument();
+    expect(screen.getByText("Cyberpunk glassmorphism dashboard")).toBeInTheDocument();
+
+    const onRegenerate = vi.fn();
+    const generatedMedia: MediaAttachment[] = [
+      {
+        type: "image",
+        url: "/api/media/generated/ui-card-1",
+        title: "Cyberpunk Dashboard",
+        source: "generated",
+        mimeType: "image/png",
+        prompt: "Cyberpunk glassmorphism dashboard in 16:9",
+        aspectRatio: "16:9",
+      },
+    ];
+
+    rerender(
+      <MediaAttachmentGallery
+        media={generatedMedia}
+        isGeneratingImage={false}
+        onRegenerate={onRegenerate}
+      />
+    );
+
+    expect(screen.queryByTestId("image-generation-skeleton")).not.toBeInTheDocument();
+
+    // Download button triggers anchor click cleanly
+    const downloadBtn = screen.getByRole("button", { name: /Download Cyberpunk Dashboard/i });
+    expect(downloadBtn).toBeInTheDocument();
+    fireEvent.click(downloadBtn);
+
+    // Copy Prompt copies original prompt
+    const copyBtn = screen.getByRole("button", { name: /Copy prompt for Cyberpunk Dashboard/i });
+    fireEvent.click(copyBtn);
+    expect(writeTextMock).toHaveBeenCalledWith("Cyberpunk glassmorphism dashboard in 16:9");
+
+    // Regenerate invokes callback with item & index
+    const regenBtn = screen.getByRole("button", { name: /Regenerate Cyberpunk Dashboard/i });
+    fireEvent.click(regenBtn);
+    expect(onRegenerate).toHaveBeenCalledWith(generatedMedia[0], 0);
+  });
 });
