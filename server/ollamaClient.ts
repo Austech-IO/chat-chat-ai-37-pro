@@ -17,6 +17,15 @@ import {
   type MediaAttachment,
   type MediaStatusEvent,
 } from "./mediaTools";
+import {
+  OPENAI_WEB_SEARCH_TOOL,
+  interceptRawWebSearchToolCall,
+  performLiveWebSearch,
+  prependLiveDateAndRules,
+  resolveSearchQueryFromContext,
+  type WebSearchResult,
+  type WebSearchSource,
+} from "./webSearchClient";
 
 export class OllamaProviderError extends Error {
   status: number;
@@ -90,6 +99,7 @@ export function getCachedDiscoveredOllamaModelNames(): string[] {
 }
 
 const OLLAMA_MEDIA_TOOLS = [
+  OPENAI_WEB_SEARCH_TOOL,
   {
     type: "function",
     function: {
@@ -337,12 +347,15 @@ export async function streamOllamaChat(opts: {
   onChunk: (token: string) => void;
   onReasoning?: (delta: string) => void;
   onMediaStatus?: (status: MediaStatusEvent) => void;
+  onWebSources?: (result: WebSearchResult) => void;
   aiClient?: GoogleGenAI;
+  webSearchRunner?: typeof performLiveWebSearch;
   fetchImpl?: typeof fetch;
 }): Promise<{
   text: string;
   reasoningContent: string | null;
   media: MediaAttachment[];
+  webSources: WebSearchSource[];
   model: string;
 }> {
   const cfg = getOllamaConfig();
@@ -355,6 +368,7 @@ export async function streamOllamaChat(opts: {
   }
 
   const fetchFn = opts.fetchImpl ?? fetch;
+  const runWebSearch = opts.webSearchRunner ?? performLiveWebSearch;
   const timeoutMs = opts.timeoutMs ?? cfg.timeoutMs;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -365,8 +379,10 @@ export async function streamOllamaChat(opts: {
     .filter((m) => m.content && m.content.trim().length > 0)
     .slice(-12);
 
-  const messages = [
-    { role: "system", content: opts.systemInstruction },
+  const preparedSystemInstruction = prependLiveDateAndRules(opts.systemInstruction);
+
+  const baseMessages = [
+    { role: "system", content: preparedSystemInstruction },
     ...(trimmedHistory.length > 0
       ? [
           ...trimmedHistory.slice(0, -1).map((m) => ({
@@ -378,14 +394,18 @@ export async function streamOllamaChat(opts: {
       : [{ role: "user", content: opts.query }]),
   ];
 
-  try {
+  const runSinglePass = async (passOpts: {
+    messages: Array<{ role: string; content: string }>;
+    includeTools: boolean;
+    streamTokens: boolean;
+  }) => {
     const resp = await fetchFn(`${cfg.baseUrl}/api/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         model: wireModel,
-        messages,
-        tools: OLLAMA_MEDIA_TOOLS,
+        messages: passOpts.messages,
+        ...(passOpts.includeTools ? { tools: OLLAMA_MEDIA_TOOLS } : {}),
         stream: true,
       }),
       signal: controller.signal,
@@ -405,12 +425,25 @@ export async function streamOllamaChat(opts: {
 
     let rawFullText = "";
     let streamedSafeText = "";
-    let fullReasoning = "";
+    let passReasoning = "";
     const toolCalls: Array<{ name: string; arguments: Record<string, unknown> }> = [];
-    const streamFilter = createToolCallStreamFilter((safeChunk) => {
-      streamedSafeText += safeChunk;
-      opts.onChunk(safeChunk);
-    });
+    const streamFilter = createToolCallStreamFilter(
+      (safeChunk) => {
+        streamedSafeText += safeChunk;
+        if (passOpts.streamTokens) {
+          opts.onChunk(safeChunk);
+        }
+      },
+      [
+        (candidate) => {
+          const webRes = interceptRawWebSearchToolCall(candidate);
+          return {
+            cleanedText: webRes.cleanedText,
+            matched: webRes.toolCalls.length > 0,
+          };
+        },
+      ]
+    );
 
     const handleChunkObj = (parsed: {
       error?: string;
@@ -431,7 +464,7 @@ export async function streamOllamaChat(opts: {
 
       const rDelta = msg.thinking || msg.reasoning_content;
       if (rDelta) {
-        fullReasoning += rDelta;
+        passReasoning += rDelta;
         opts.onReasoning?.(rDelta);
       }
       if (msg.content) {
@@ -498,10 +531,27 @@ export async function streamOllamaChat(opts: {
 
     streamFilter.flush();
 
-    const intercepted = interceptRawImageToolCall(rawFullText);
+    return {
+      rawFullText,
+      streamedSafeText,
+      reasoning: passReasoning,
+      toolCalls,
+    };
+  };
+
+  try {
+    const pass1 = await runSinglePass({
+      messages: baseMessages,
+      includeTools: true,
+      streamTokens: true,
+    });
+
+    const interceptedImg = interceptRawImageToolCall(pass1.rawFullText);
+    const interceptedWeb = interceptRawWebSearchToolCall(interceptedImg.cleanedText);
+
     const allToolCalls: Array<{ name: string; arguments: Record<string, unknown> }> = [
-      ...toolCalls,
-      ...intercepted.toolCalls.map((tc) => ({
+      ...pass1.toolCalls,
+      ...interceptedImg.toolCalls.map((tc) => ({
         name: "generate_image",
         arguments: {
           prompt: tc.prompt,
@@ -509,11 +559,84 @@ export async function streamOllamaChat(opts: {
           title: tc.title,
         },
       })),
+      ...interceptedWeb.toolCalls.map((tc) => ({
+        name: "web_search",
+        arguments: { query: tc.query },
+      })),
     ];
+
+    const webSearchCalls = allToolCalls.filter(
+      (tc) => tc.name.toLowerCase() === "web_search"
+    );
+    const mediaToolCalls = allToolCalls.filter(
+      (tc) => tc.name.toLowerCase() !== "web_search"
+    );
+
+    const collectedWebSources: WebSearchSource[] = [];
+    const webContextBlocks: string[] = [];
+    for (const tc of webSearchCalls.slice(0, 2)) {
+      const searchQuery = resolveSearchQueryFromContext(
+        String(tc.arguments.query || opts.query),
+        opts.query,
+        opts.history
+      );
+      if (!searchQuery) continue;
+      try {
+        const searchResult = await runWebSearch(searchQuery, 5, 3, {
+          signal: controller.signal,
+        });
+        collectedWebSources.push(...searchResult.sources);
+        webContextBlocks.push(searchResult.contextBlock);
+        opts.onWebSources?.(searchResult);
+      } catch (wsErr) {
+        webContextBlocks.push(
+          `Web search for "${searchQuery}" failed: ${
+            wsErr instanceof Error ? wsErr.message : "Unavailable"
+          }`
+        );
+      }
+    }
+
+    let finalText =
+      interceptedImg.toolCalls.length > 0 || interceptedWeb.toolCalls.length > 0
+        ? interceptedWeb.cleanedText
+        : pass1.streamedSafeText;
+    let combinedReasoning = pass1.reasoning;
+
+    // If web_search was invoked, perform a grounded follow-up pass with live results + current date
+    if (webContextBlocks.length > 0 && !opts.signal?.aborted) {
+      const groundedSystemInstruction = prependLiveDateAndRules(
+        `${opts.systemInstruction}
+
+${webContextBlocks.join("\n\n")}
+
+Answer the user's question directly using the live web context above and cite sources inline as [1], [2], etc.`,
+        true
+      );
+
+      const groundedMessages = [
+        { role: "system", content: groundedSystemInstruction },
+        ...baseMessages.slice(1),
+      ];
+      if (finalText.trim()) {
+        opts.onChunk("\n\n");
+      }
+      const pass2 = await runSinglePass({
+        messages: groundedMessages,
+        includeTools: false,
+        streamTokens: true,
+      });
+      finalText = finalText.trim()
+        ? `${finalText.trim()}\n\n${pass2.streamedSafeText.trim()}`
+        : pass2.streamedSafeText;
+      if (pass2.reasoning) {
+        combinedReasoning = [combinedReasoning, pass2.reasoning].filter(Boolean).join("\n");
+      }
+    }
 
     const collectedMedia: MediaAttachment[] = [];
     let toolFailureMessage: string | null = null;
-    for (const tc of allToolCalls) {
+    for (const tc of mediaToolCalls) {
       try {
         const items = await dispatchMediaToolCall({
           name: tc.name,
@@ -533,7 +656,6 @@ export async function streamOllamaChat(opts: {
       collectedMedia as unknown as Array<Record<string, unknown>>
     );
 
-    let finalText = intercepted.toolCalls.length > 0 ? intercepted.cleanedText : streamedSafeText;
     if (!finalText.trim() && normalizedMedia.length > 0) {
       const firstImage = normalizedMedia.find((m) => m.type === "image");
       finalText = firstImage
@@ -547,8 +669,9 @@ export async function streamOllamaChat(opts: {
 
     return {
       text: finalText,
-      reasoningContent: fullReasoning.trim() || null,
+      reasoningContent: combinedReasoning.trim() || null,
       media: normalizedMedia,
+      webSources: collectedWebSources,
       model: wireModel,
     };
   } catch (err) {

@@ -3,6 +3,13 @@ import { GEMINI_HYBRID_MODEL, isGeminiConfigured } from "./geminiClient";
 export const DEFAULT_BIG_PICKLE_BASE_URL = "https://opencode.ai/zen/v1";
 export const DEFAULT_BIG_PICKLE_MODEL = "big-pickle";
 export const BIG_PICKLE_ALIASES = new Set(["big-pickle", "opencode/big-pickle"]);
+export const DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
+
+const THIRD_PARTY_BARE_CLOUD_MODELS = new Set([
+  "qwen-max",
+  "qwen-plus",
+  "qwen-turbo",
+]);
 
 export const DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434";
 export const DEFAULT_OLLAMA_CHAT_MODEL = "qwen3.5:4b";
@@ -117,6 +124,73 @@ export function resolveBigPickleWireModel(modelName?: string | null): string {
   const lower = trimmed.toLowerCase();
   if (BIG_PICKLE_ALIASES.has(lower)) return cfg.model;
   if (lower.startsWith("opencode/")) return trimmed.slice("opencode/".length);
+  return trimmed;
+}
+
+export function getOpenRouterConfig(): {
+  apiKey: string;
+  baseUrl: string;
+  configured: boolean;
+} {
+  const apiKey = (process.env.OPENROUTER_API_KEY || "").trim();
+  const baseUrl = (
+    process.env.OPENROUTER_BASE_URL || DEFAULT_OPENROUTER_BASE_URL
+  )
+    .trim()
+    .replace(/\/+$/, "");
+
+  return {
+    apiKey,
+    baseUrl: baseUrl || DEFAULT_OPENROUTER_BASE_URL,
+    configured: apiKey.length > 0 && !apiKey.includes("placeholder"),
+  };
+}
+
+export function isOpenRouterCloudModel(modelName?: string | null): boolean {
+  if (!modelName || typeof modelName !== "string") return false;
+  const trimmed = modelName.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+
+  if (
+    lower === "auto" ||
+    lower === "gemini/hybrid-mcp" ||
+    lower.startsWith("google/") ||
+    lower.startsWith("gemini") ||
+    lower === "ollama" ||
+    lower.startsWith("ollama/") ||
+    isBigPickleModel(trimmed) ||
+    isOllamaModel(trimmed)
+  ) {
+    return false;
+  }
+
+  if (lower.startsWith("or:") || THIRD_PARTY_BARE_CLOUD_MODELS.has(lower)) {
+    return true;
+  }
+
+  return (
+    lower.startsWith("deepseek/") ||
+    lower.startsWith("anthropic/") ||
+    lower.startsWith("openai/") ||
+    lower.startsWith("x-ai/") ||
+    lower.startsWith("qwen/") ||
+    lower.startsWith("meta-llama/") ||
+    lower.startsWith("mistralai/") ||
+    trimmed.includes("/")
+  );
+}
+
+export function resolveOpenRouterWireModel(modelName?: string | null): string {
+  const trimmed = (modelName || "").trim();
+  if (!trimmed) return "deepseek/deepseek-chat";
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("or:")) {
+    return trimmed.slice(3).trim() || "deepseek/deepseek-chat";
+  }
+  if (lower === "qwen-max" || lower === "qwen-plus" || lower === "qwen-turbo") {
+    return `qwen/${lower}`;
+  }
   return trimmed;
 }
 
@@ -301,6 +375,7 @@ export function getLocalOllamaDefaults(): LocalOllamaModelDescriptor[] {
 
 export function getRemoteProviders(): RemoteProviderDescriptor[] {
   const bp = getBigPickleConfig();
+  const orCfg = getOpenRouterConfig();
   return [
     {
       id: "gemini/hybrid-mcp",
@@ -325,6 +400,18 @@ export function getRemoteProviders(): RemoteProviderDescriptor[] {
       supports_tools: true,
       context_window: 200000,
       configured: bp.configured,
+    },
+    {
+      id: "deepseek/deepseek-chat",
+      model: "deepseek/deepseek-chat",
+      provider: "openrouter",
+      baseUrl: orCfg.baseUrl,
+      is_local: false,
+      is_ollama: false,
+      supports_reasoning: true,
+      supports_tools: true,
+      context_window: 128000,
+      configured: orCfg.configured,
     },
   ];
 }

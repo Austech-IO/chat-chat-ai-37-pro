@@ -237,6 +237,52 @@ export async function consumeSseStream(
       return;
     }
 
+    if (currentEvent === "sources") {
+      try {
+        const parsed = JSON.parse(json) as {
+          provider?: string;
+          query?: string;
+          sources?: Array<{
+            index?: number;
+            title?: string;
+            url?: string;
+            snippet?: string;
+            markdown?: string | null;
+          }>;
+        };
+        const list = Array.isArray(parsed.sources) ? parsed.sources : [];
+        if (list.length > 0) {
+          const validSources = list.filter(
+            (s) => typeof s.url === "string" && s.url.trim().length > 0
+          );
+          handlers.onContext?.({
+            memories: [],
+            citations: validSources.map((s, idx) => ({
+              id: `web-cit-${s.index ?? idx + 1}`,
+              document_id: String(s.url),
+              file_name: String(s.title || s.url),
+              page_number: s.index ?? idx + 1,
+              snippet: String(s.markdown || s.snippet || s.url).slice(0, 800),
+              score: 0.95,
+              similarity: 0.95,
+              url: String(s.url),
+              source_type: "web",
+            })),
+            webSearch: {
+              status: validSources.length > 0 ? "success" : "failed",
+              query: parsed.query || "",
+              ...(parsed.provider ? { provider: parsed.provider } : {}),
+              resultCount: validSources.length,
+              ...(validSources.length === 0 ? { error: "No live sources returned." } : {}),
+            },
+          });
+        }
+      } catch {
+        // Ignore malformed sources metadata
+      }
+      return;
+    }
+
     if (currentEvent === "media_status") {
       try {
         const parsedStatus = JSON.parse(json) as MediaStatusEvent;

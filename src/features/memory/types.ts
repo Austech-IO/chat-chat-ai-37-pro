@@ -31,6 +31,8 @@ export type CitationSource = {
   snippet: string;
   score: number;
   similarity: number;
+  url?: string;
+  source_type?: "document" | "web";
 };
 
 export type MemoryReference = {
@@ -39,7 +41,16 @@ export type MemoryReference = {
   similarity: number;
 };
 
+export type WebSearchStatusInfo = {
+  status: "searching" | "success" | "failed";
+  query: string;
+  provider?: string;
+  resultCount?: number;
+  error?: string;
+};
+
 export type ChatContext = {
   memories: MemoryReference[];
   citations: CitationSource[];
+  webSearch?: WebSearchStatusInfo;
 };

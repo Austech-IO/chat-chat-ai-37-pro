@@ -1,6 +1,32 @@
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenAI, type Content } from "@google/genai";
+import {
+  performLiveWebSearch,
+  prependLiveDateAndRules,
+  resolveSearchQueryFromContext,
+  webSearchDeclaration,
+  type WebSearchResult,
+} from "./webSearchClient";
 
 export const GEMINI_HYBRID_MODEL = "gemini-4-hydrogen";
+
+export function resolveGeminiWireModel(requestedModel?: string): string {
+  const trimmed = (requestedModel || "").trim();
+  if (
+    !trimmed ||
+    trimmed === "Auto" ||
+    trimmed === "gemini/hybrid-mcp" ||
+    trimmed === "google/gemini-3-flash-preview"
+  ) {
+    return GEMINI_HYBRID_MODEL;
+  }
+  if (trimmed.startsWith("google/")) {
+    return trimmed.slice("google/".length) || GEMINI_HYBRID_MODEL;
+  }
+  if (trimmed.toLowerCase().startsWith("gemini")) {
+    return trimmed;
+  }
+  return GEMINI_HYBRID_MODEL;
+}
 
 export interface GeminiErrorInfo {
   status: number;
@@ -104,17 +130,24 @@ export async function streamGeminiHybridResponse(opts: {
   systemInstruction: string;
   model?: string;
   signal?: AbortSignal;
+  enableWebSearchTool?: boolean;
+  aiClient?: GoogleGenAI;
+  webSearchRunner?: typeof performLiveWebSearch;
+  onWebSources?: (result: WebSearchResult) => void;
+  onWebSearchError?: (info: { query: string; error: string }) => void;
   onChunk: (text: string) => void;
 }): Promise<string> {
-  const ai = createGeminiClient();
-  const model = opts.model || GEMINI_HYBRID_MODEL;
+  const ai = opts.aiClient || createGeminiClient();
+  const model = resolveGeminiWireModel(opts.model);
+  const runWebSearch = opts.webSearchRunner ?? performLiveWebSearch;
+  const webToolsEnabled = opts.enableWebSearchTool ?? true;
 
   const trimmedHistory = (opts.history || [])
     .filter((m) => m.content && m.content.trim().length > 0)
     .slice(-12);
 
   // Build contents array for multi-turn context if history exists
-  const contents =
+  const contents: Content[] =
     trimmedHistory.length > 0
       ? [
           ...trimmedHistory.slice(0, -1).map((m) => ({
@@ -126,25 +159,143 @@ export async function streamGeminiHybridResponse(opts: {
             parts: [{ text: opts.query }],
           },
         ]
-      : opts.query;
+      : [
+          {
+            role: "user" as const,
+            parts: [{ text: opts.query }],
+          },
+        ];
+
+  const preparedSystemInstruction = prependLiveDateAndRules(opts.systemInstruction);
 
   const responseStream = await ai.models.generateContentStream({
     model,
     contents,
     config: {
-      systemInstruction: opts.systemInstruction,
+      systemInstruction: preparedSystemInstruction,
+      ...(webToolsEnabled
+        ? { tools: [{ functionDeclarations: [webSearchDeclaration] }] }
+        : {}),
     },
   });
 
   let fullText = "";
+  let pendingModelContent: Content | undefined;
+  let webSearchCall:
+    | { id?: string; name?: string; args?: Record<string, unknown> }
+    | undefined;
+
   for await (const chunk of responseStream) {
     if (opts.signal?.aborted) {
       break;
     }
+
+    const calls = chunk.functionCalls;
+    if (calls && calls.length > 0 && !webSearchCall) {
+      const match = calls.find((c) => c.name === "web_search");
+      if (match) {
+        webSearchCall = {
+          id: match.id,
+          name: match.name,
+          args: match.args as Record<string, unknown> | undefined,
+        };
+        pendingModelContent = chunk.candidates?.[0]?.content;
+        continue;
+      }
+    }
+
     const textPart = chunk.text;
     if (textPart) {
       fullText += textPart;
       opts.onChunk(textPart);
+    }
+  }
+
+  // Execute live Cloudflare Worker web_search function call if Gemini requested it
+  if (webSearchCall && !opts.signal?.aborted) {
+    const searchQuery = resolveSearchQueryFromContext(
+      String(webSearchCall.args?.query || opts.query),
+      opts.query,
+      opts.history
+    );
+    let functionResponsePayload: Record<string, unknown>;
+
+    try {
+      const searchResult = await runWebSearch(searchQuery, 5, 3, {
+        signal: opts.signal,
+      });
+      opts.onWebSources?.(searchResult);
+      functionResponsePayload = {
+        date: searchResult.date,
+        provider: searchResult.provider,
+        contextBlock: searchResult.contextBlock,
+        sources: searchResult.sources.map((s) => ({
+          index: s.index,
+          title: s.title,
+          url: s.url,
+          snippet: s.snippet,
+        })),
+      };
+    } catch (err) {
+      const errMessage = err instanceof Error ? err.message : "Live web search failed.";
+      opts.onWebSearchError?.({ query: searchQuery, error: errMessage });
+      functionResponsePayload = {
+        error: errMessage,
+        date: new Date().toISOString().split("T")[0],
+      };
+    }
+
+    const modelTurn: Content = pendingModelContent ?? {
+      role: "model",
+      parts: [
+        {
+          functionCall: {
+            id: webSearchCall.id,
+            name: "web_search",
+            args: { query: searchQuery },
+          },
+        },
+      ],
+    };
+
+    const followUpContents: Content[] = [
+      ...contents,
+      modelTurn,
+      {
+        role: "user",
+        parts: [
+          {
+            functionResponse: {
+              id: webSearchCall.id,
+              name: "web_search",
+              response: functionResponsePayload,
+            },
+          },
+        ],
+      },
+    ];
+
+    const followUpStream = await ai.models.generateContentStream({
+      model,
+      contents: followUpContents,
+      config: {
+        systemInstruction: prependLiveDateAndRules(
+          `${opts.systemInstruction}\n\nCite live web sources inline using [1], [2], etc.`,
+          true
+        ),
+        ...(webToolsEnabled
+          ? { tools: [{ functionDeclarations: [webSearchDeclaration] }] }
+          : {}),
+      },
+    });
+
+    for await (const chunk of followUpStream) {
+      if (opts.signal?.aborted) break;
+      const textPart = chunk.text;
+      if (textPart) {
+        fullText += textPart;
+        opts.onChunk(textPart);
+      }
     }
   }
 

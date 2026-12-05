@@ -8,6 +8,15 @@ import {
   type MediaAttachment,
   type MediaStatusEvent,
 } from "./mediaTools";
+import {
+  OPENAI_WEB_SEARCH_TOOL,
+  interceptRawWebSearchToolCall,
+  performLiveWebSearch,
+  prependLiveDateAndRules,
+  resolveSearchQueryFromContext,
+  type WebSearchResult,
+  type WebSearchSource,
+} from "./webSearchClient";
 
 export class BigPickleProviderError extends Error {
   status: number;
@@ -49,6 +58,7 @@ export class BigPickleRateLimitError extends BigPickleProviderError {
 }
 
 const OPENAI_MEDIA_TOOLS = [
+  OPENAI_WEB_SEARCH_TOOL,
   {
     type: "function",
     function: {
@@ -131,11 +141,14 @@ export async function streamBigPickleChatCompletions(opts: {
   onChunk: (token: string) => void;
   onReasoning?: (delta: string) => void;
   onMediaStatus?: (status: MediaStatusEvent) => void;
+  onWebSources?: (result: WebSearchResult) => void;
+  webSearchRunner?: typeof performLiveWebSearch;
   fetchImpl?: typeof fetch;
 }): Promise<{
   text: string;
   reasoningContent: string | null;
   media: MediaAttachment[];
+  webSources: WebSearchSource[];
   model: string;
 }> {
   const cfg = getBigPickleConfig();
@@ -146,6 +159,7 @@ export async function streamBigPickleChatCompletions(opts: {
   }
 
   const fetchFn = opts.fetchImpl ?? fetch;
+  const runWebSearch = opts.webSearchRunner ?? performLiveWebSearch;
   const endpoint = `${cfg.baseUrl}/chat/completions`;
   const wireModel = resolveBigPickleWireModel(opts.model);
   const timeoutMs = opts.timeoutMs ?? 45000;
@@ -155,8 +169,10 @@ export async function streamBigPickleChatCompletions(opts: {
     .filter((m) => m.content && m.content.trim().length > 0)
     .slice(-12);
 
-  const messages = [
-    { role: "system", content: opts.systemInstruction },
+  const preparedSystemInstruction = prependLiveDateAndRules(opts.systemInstruction);
+
+  const baseMessages = [
+    { role: "system", content: preparedSystemInstruction },
     ...(trimmedHistory.length > 0
       ? [
           ...trimmedHistory.slice(0, -1).map((m) => ({
@@ -168,204 +184,233 @@ export async function streamBigPickleChatCompletions(opts: {
       : [{ role: "user", content: opts.query }]),
   ];
 
-  const payload = {
-    model: wireModel,
-    messages,
-    tools: OPENAI_MEDIA_TOOLS,
-    stream: true,
-  };
-
-  let resp: Response | null = null;
-  let lastErr: Error | null = null;
-
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    const attemptController = new AbortController();
-    const timer = setTimeout(() => attemptController.abort(), timeoutMs);
-    const onParentAbort = () => attemptController.abort();
-    opts.signal?.addEventListener("abort", onParentAbort, { once: true });
-
-    try {
-      resp = await fetchFn(endpoint, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${cfg.apiKey}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(payload),
-        signal: attemptController.signal,
-      });
-
-      if (resp.ok) {
-        lastErr = null;
-        break;
-      }
-
-      const rawErr = await resp.text().catch(() => "");
-      if (resp.status === 429) {
-        lastErr = new BigPickleRateLimitError(
-          extractOpenAiErrorMessage(rawErr, "opencode/big-pickle rate limit exceeded (429).")
-        );
-      } else if (resp.status >= 500) {
-        lastErr = new BigPickleProviderError(
-          extractOpenAiErrorMessage(
-            rawErr,
-            `opencode/big-pickle returned upstream error (${resp.status}).`
-          ),
-          { status: resp.status }
-        );
-      } else {
-        throw new BigPickleProviderError(
-          extractOpenAiErrorMessage(rawErr, `opencode/big-pickle request failed (${resp.status}).`),
-          { status: resp.status }
-        );
-      }
-    } catch (err) {
-      if (err instanceof BigPickleProviderError && err.status < 500 && err.status !== 429) {
-        throw err;
-      }
-      if (opts.signal?.aborted) {
-        throw err;
-      }
-      lastErr =
-        err instanceof BigPickleProviderError
-          ? err
-          : new BigPickleProviderError(
-              err instanceof Error ? err.message : "Network error calling opencode/big-pickle",
-              { status: 504 }
-            );
-    } finally {
-      clearTimeout(timer);
-      opts.signal?.removeEventListener("abort", onParentAbort);
-    }
-
-    if (attempt < maxRetries) {
-      await new Promise((resolve) => setTimeout(resolve, 150 * Math.pow(2, attempt)));
-    }
-  }
-
-  if (lastErr || !resp || !resp.ok) {
-    throw (
-      lastErr ??
-      new BigPickleProviderError("Unable to reach opencode/big-pickle endpoint.")
-    );
-  }
-
-  let rawFullText = "";
-  let streamedSafeText = "";
-  let fullReasoning = "";
-  const toolCalls: Array<{ name: string; arguments: string }> = [];
-  const streamFilter = createToolCallStreamFilter((safeChunk) => {
-    streamedSafeText += safeChunk;
-    opts.onChunk(safeChunk);
-  });
-
-  const contentType = resp.headers.get("content-type") || "";
-  if (contentType.includes("application/json")) {
-    const json = (await resp.json()) as {
-      choices?: Array<{
-        message?: {
-          content?: string;
-          reasoning_content?: string;
-          reasoning?: string;
-          tool_calls?: Array<{
-            function?: { name?: string; arguments?: string };
-          }>;
-        };
-      }>;
+  const executeCompletionPass = async (passOpts: {
+    messages: Array<{ role: string; content: string }>;
+    includeTools: boolean;
+  }) => {
+    const payload = {
+      model: wireModel,
+      messages: passOpts.messages,
+      ...(passOpts.includeTools ? { tools: OPENAI_MEDIA_TOOLS } : {}),
+      stream: true,
     };
-    const msg = json.choices?.[0]?.message;
-    const reasoning = msg?.reasoning_content || msg?.reasoning || "";
-    if (reasoning) {
-      fullReasoning = reasoning;
-      opts.onReasoning?.(reasoning);
-    }
-    if (msg?.content) {
-      rawFullText = msg.content;
-      streamFilter.push(msg.content);
-    }
-    for (const tc of msg?.tool_calls || []) {
-      if (tc.function?.name) {
-        toolCalls.push({
-          name: tc.function.name,
-          arguments:
-            typeof tc.function.arguments === "string"
-              ? tc.function.arguments
-              : JSON.stringify(tc.function.arguments || {}),
-        });
-      }
-    }
-  } else if (resp.body) {
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
 
-    const handleLine = (rawLine: string) => {
-      const line = rawLine.trim();
-      if (!line.startsWith("data:")) return;
-      const jsonStr = line.slice(5).trim();
-      if (!jsonStr || jsonStr === "[DONE]") return;
+    let resp: Response | null = null;
+    let lastErr: Error | null = null;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const attemptController = new AbortController();
+      const timer = setTimeout(() => attemptController.abort(), timeoutMs);
+      const onParentAbort = () => attemptController.abort();
+      opts.signal?.addEventListener("abort", onParentAbort, { once: true });
 
       try {
-        const parsed = JSON.parse(jsonStr) as {
-          choices?: Array<{
-            delta?: {
-              content?: string;
-              reasoning_content?: string;
-              reasoning?: string;
-              tool_calls?: Array<{
-                index?: number;
-                function?: { name?: string; arguments?: string };
-              }>;
-            };
-          }>;
-        };
-        const delta = parsed.choices?.[0]?.delta;
-        if (!delta) return;
+        resp = await fetchFn(endpoint, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${cfg.apiKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(payload),
+          signal: attemptController.signal,
+        });
 
-        const rDelta = delta.reasoning_content || delta.reasoning;
-        if (rDelta) {
-          fullReasoning += rDelta;
-          opts.onReasoning?.(rDelta);
+        if (resp.ok) {
+          lastErr = null;
+          break;
         }
-        if (delta.content) {
-          rawFullText += delta.content;
-          streamFilter.push(delta.content);
+
+        const rawErr = await resp.text().catch(() => "");
+        if (resp.status === 429) {
+          lastErr = new BigPickleRateLimitError(
+            extractOpenAiErrorMessage(rawErr, "opencode/big-pickle rate limit exceeded (429).")
+          );
+        } else if (resp.status >= 500) {
+          lastErr = new BigPickleProviderError(
+            extractOpenAiErrorMessage(
+              rawErr,
+              `opencode/big-pickle returned upstream error (${resp.status}).`
+            ),
+            { status: resp.status }
+          );
+        } else {
+          throw new BigPickleProviderError(
+            extractOpenAiErrorMessage(rawErr, `opencode/big-pickle request failed (${resp.status}).`),
+            { status: resp.status }
+          );
         }
-        for (const tc of delta.tool_calls || []) {
-          const idx = tc.index ?? toolCalls.length;
-          while (toolCalls.length <= idx) {
-            toolCalls.push({ name: "", arguments: "" });
+      } catch (err) {
+        if (err instanceof BigPickleProviderError && err.status < 500 && err.status !== 429) {
+          throw err;
+        }
+        if (opts.signal?.aborted) {
+          throw err;
+        }
+        lastErr =
+          err instanceof BigPickleProviderError
+            ? err
+            : new BigPickleProviderError(
+                err instanceof Error ? err.message : "Network error calling opencode/big-pickle",
+                { status: 504 }
+              );
+      } finally {
+        clearTimeout(timer);
+        opts.signal?.removeEventListener("abort", onParentAbort);
+      }
+
+      if (attempt < maxRetries) {
+        await new Promise((resolve) => setTimeout(resolve, 150 * Math.pow(2, attempt)));
+      }
+    }
+
+    if (lastErr || !resp || !resp.ok) {
+      throw (
+        lastErr ??
+        new BigPickleProviderError("Unable to reach opencode/big-pickle endpoint.")
+      );
+    }
+
+    let rawFullText = "";
+    let streamedSafeText = "";
+    let passReasoning = "";
+    const toolCalls: Array<{ name: string; arguments: string }> = [];
+    const streamFilter = createToolCallStreamFilter(
+      (safeChunk) => {
+        streamedSafeText += safeChunk;
+        opts.onChunk(safeChunk);
+      },
+      [
+        (candidate) => {
+          const webRes = interceptRawWebSearchToolCall(candidate);
+          return {
+            cleanedText: webRes.cleanedText,
+            matched: webRes.toolCalls.length > 0,
+          };
+        },
+      ]
+    );
+
+    const contentType = resp.headers.get("content-type") || "";
+    if (contentType.includes("application/json")) {
+      const json = (await resp.json()) as {
+        choices?: Array<{
+          message?: {
+            content?: string;
+            reasoning_content?: string;
+            reasoning?: string;
+            tool_calls?: Array<{
+              function?: { name?: string; arguments?: string };
+            }>;
+          };
+        }>;
+      };
+      const msg = json.choices?.[0]?.message;
+      const reasoning = msg?.reasoning_content || msg?.reasoning || "";
+      if (reasoning) {
+        passReasoning = reasoning;
+        opts.onReasoning?.(reasoning);
+      }
+      if (msg?.content) {
+        rawFullText = msg.content;
+        streamFilter.push(msg.content);
+      }
+      for (const tc of msg?.tool_calls || []) {
+        if (tc.function?.name) {
+          toolCalls.push({
+            name: tc.function.name,
+            arguments:
+              typeof tc.function.arguments === "string"
+                ? tc.function.arguments
+                : JSON.stringify(tc.function.arguments || {}),
+          });
+        }
+      }
+    } else if (resp.body) {
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      const handleLine = (rawLine: string) => {
+        const line = rawLine.trim();
+        if (!line.startsWith("data:")) return;
+        const jsonStr = line.slice(5).trim();
+        if (!jsonStr || jsonStr === "[DONE]") return;
+
+        try {
+          const parsed = JSON.parse(jsonStr) as {
+            choices?: Array<{
+              delta?: {
+                content?: string;
+                reasoning_content?: string;
+                reasoning?: string;
+                tool_calls?: Array<{
+                  index?: number;
+                  function?: { name?: string; arguments?: string };
+                }>;
+              };
+            }>;
+          };
+          const delta = parsed.choices?.[0]?.delta;
+          if (!delta) return;
+
+          const rDelta = delta.reasoning_content || delta.reasoning;
+          if (rDelta) {
+            passReasoning += rDelta;
+            opts.onReasoning?.(rDelta);
           }
-          if (tc.function?.name) toolCalls[idx].name = tc.function.name;
-          if (tc.function?.arguments) toolCalls[idx].arguments += tc.function.arguments;
+          if (delta.content) {
+            rawFullText += delta.content;
+            streamFilter.push(delta.content);
+          }
+          for (const tc of delta.tool_calls || []) {
+            const idx = tc.index ?? toolCalls.length;
+            while (toolCalls.length <= idx) {
+              toolCalls.push({ name: "", arguments: "" });
+            }
+            if (tc.function?.name) toolCalls[idx].name = tc.function.name;
+            if (tc.function?.arguments) toolCalls[idx].arguments += tc.function.arguments;
+          }
+        } catch {
+          // Ignore split/incomplete chunk lines
         }
-      } catch {
-        // Ignore split/incomplete chunk lines
+      };
+
+      while (!opts.signal?.aborted) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let nl: number;
+        while ((nl = buffer.indexOf("\n")) !== -1) {
+          handleLine(buffer.slice(0, nl));
+          buffer = buffer.slice(nl + 1);
+        }
       }
+      if (buffer.trim()) {
+        for (const trailing of buffer.split("\n")) {
+          if (trailing.trim()) handleLine(trailing);
+        }
+      }
+    }
+
+    streamFilter.flush();
+
+    return {
+      rawFullText,
+      streamedSafeText,
+      reasoning: passReasoning,
+      toolCalls,
     };
+  };
 
-    while (!opts.signal?.aborted) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      let nl: number;
-      while ((nl = buffer.indexOf("\n")) !== -1) {
-        handleLine(buffer.slice(0, nl));
-        buffer = buffer.slice(nl + 1);
-      }
-    }
-    if (buffer.trim()) {
-      for (const trailing of buffer.split("\n")) {
-        if (trailing.trim()) handleLine(trailing);
-      }
-    }
-  }
+  const pass1 = await executeCompletionPass({
+    messages: baseMessages,
+    includeTools: true,
+  });
 
-  streamFilter.flush();
-
-  const intercepted = interceptRawImageToolCall(rawFullText);
+  const interceptedImg = interceptRawImageToolCall(pass1.rawFullText);
+  const interceptedWeb = interceptRawWebSearchToolCall(interceptedImg.cleanedText);
   const parsedToolCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
-  for (const tc of toolCalls) {
+  for (const tc of pass1.toolCalls) {
     if (!tc.name) continue;
     let parsedArgs: Record<string, unknown> = {};
     try {
@@ -375,7 +420,7 @@ export async function streamBigPickleChatCompletions(opts: {
     }
     parsedToolCalls.push({ name: tc.name, args: parsedArgs });
   }
-  for (const rawTc of intercepted.toolCalls) {
+  for (const rawTc of interceptedImg.toolCalls) {
     parsedToolCalls.push({
       name: "generate_image",
       args: {
@@ -385,10 +430,85 @@ export async function streamBigPickleChatCompletions(opts: {
       },
     });
   }
+  for (const rawWebTc of interceptedWeb.toolCalls) {
+    parsedToolCalls.push({
+      name: "web_search",
+      args: {
+        query: rawWebTc.query,
+      },
+    });
+  }
+
+  const webSearchCalls = parsedToolCalls.filter(
+    (tc) => tc.name.toLowerCase() === "web_search"
+  );
+  const mediaToolCalls = parsedToolCalls.filter(
+    (tc) => tc.name.toLowerCase() !== "web_search"
+  );
+
+  const collectedWebSources: WebSearchSource[] = [];
+  const webContextBlocks: string[] = [];
+  for (const tc of webSearchCalls.slice(0, 2)) {
+    const searchQuery = resolveSearchQueryFromContext(
+      String(tc.args.query || opts.query),
+      opts.query,
+      opts.history
+    );
+    if (!searchQuery) continue;
+    try {
+      const searchResult = await runWebSearch(searchQuery, 5, 3, {
+        signal: opts.signal,
+      });
+      collectedWebSources.push(...searchResult.sources);
+      webContextBlocks.push(searchResult.contextBlock);
+      opts.onWebSources?.(searchResult);
+    } catch (wsErr) {
+      webContextBlocks.push(
+        `Web search for "${searchQuery}" failed: ${
+          wsErr instanceof Error ? wsErr.message : "Unavailable"
+        }`
+      );
+    }
+  }
+
+  let finalText =
+    interceptedImg.toolCalls.length > 0 || interceptedWeb.toolCalls.length > 0
+      ? interceptedWeb.cleanedText
+      : pass1.streamedSafeText;
+  let combinedReasoning = pass1.reasoning;
+
+  if (webContextBlocks.length > 0 && !opts.signal?.aborted) {
+    const groundedSystemInstruction = prependLiveDateAndRules(
+      `${opts.systemInstruction}
+
+${webContextBlocks.join("\n\n")}
+
+Answer the user's question directly using the live web context above and cite sources inline as [1], [2], etc.`,
+      true
+    );
+
+    const groundedMessages = [
+      { role: "system", content: groundedSystemInstruction },
+      ...baseMessages.slice(1),
+    ];
+    if (finalText.trim()) {
+      opts.onChunk("\n\n");
+    }
+    const pass2 = await executeCompletionPass({
+      messages: groundedMessages,
+      includeTools: false,
+    });
+    finalText = finalText.trim()
+      ? `${finalText.trim()}\n\n${pass2.streamedSafeText.trim()}`
+      : pass2.streamedSafeText;
+    if (pass2.reasoning) {
+      combinedReasoning = [combinedReasoning, pass2.reasoning].filter(Boolean).join("\n");
+    }
+  }
 
   const collectedMedia: MediaAttachment[] = [];
   let toolFailureMessage: string | null = null;
-  for (const tc of parsedToolCalls) {
+  for (const tc of mediaToolCalls) {
     try {
       const result = await dispatchMediaToolCall({
         name: tc.name,
@@ -407,7 +527,6 @@ export async function streamBigPickleChatCompletions(opts: {
     collectedMedia as unknown as Array<Record<string, unknown>>
   );
 
-  let finalText = intercepted.toolCalls.length > 0 ? intercepted.cleanedText : streamedSafeText;
   if (!finalText.trim() && normalizedMedia.length > 0) {
     const firstImage = normalizedMedia.find((m) => m.type === "image");
     finalText = firstImage
@@ -421,8 +540,9 @@ export async function streamBigPickleChatCompletions(opts: {
 
   return {
     text: finalText,
-    reasoningContent: fullReasoning.trim() || null,
+    reasoningContent: combinedReasoning.trim() || null,
     media: normalizedMedia,
+    webSources: collectedWebSources,
     model: wireModel,
   };
 }

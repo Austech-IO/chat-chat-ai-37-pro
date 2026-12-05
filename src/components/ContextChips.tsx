@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { FileText, Brain, ExternalLink, Copy, Check, Sparkles } from "lucide-react";
+import { FileText, Brain, ExternalLink, Copy, Check, Globe, AlertTriangle } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -9,13 +9,31 @@ import type { ChatContext, CitationSource, MemoryReference } from "@/features/me
 import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 
+function extractHostname(url?: string): string {
+  if (!url) return "";
+  try {
+    return new URL(url).hostname.replace(/^www\./, "");
+  } catch {
+    return "";
+  }
+}
+
 export function ContextChips({ context }: { context: ChatContext | null }) {
   const [activeCitation, setActiveCitation] = useState<CitationSource | null>(null);
   const [activeMemory, setActiveMemory] = useState<MemoryReference | null>(null);
   const [copied, setCopied] = useState(false);
   const navigate = useNavigate();
 
-  if (!context || (context.citations.length === 0 && context.memories.length === 0)) return null;
+  if (
+    !context ||
+    (context.citations.length === 0 && context.memories.length === 0 && !context.webSearch)
+  ) {
+    return null;
+  }
+
+  const webCitations = context.citations.filter(
+    (c) => c.source_type === "web" || /^https?:\/\//i.test(c.url || "")
+  );
 
   const handleCopyExcerpt = async (text: string) => {
     await navigator.clipboard.writeText(text);
@@ -27,6 +45,34 @@ export function ContextChips({ context }: { context: ChatContext | null }) {
   return (
     <>
       <div className="flex flex-wrap items-center gap-1.5 pt-1">
+        {/* Live Web Search Diagnostic / Status Pill */}
+        {context.webSearch?.status === "failed" && (
+          <div
+            role="status"
+            data-testid="web-search-failed-badge"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-300"
+          >
+            <AlertTriangle className="h-3 w-3 shrink-0" />
+            <span className="truncate max-w-[320px]">
+              Web search failed: {context.webSearch.error || "No live sources retrieved"}
+            </span>
+          </div>
+        )}
+
+        {(context.webSearch?.status === "success" || webCitations.length > 0) && (
+          <div
+            role="status"
+            data-testid="web-search-success-badge"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 text-[11px] font-medium text-sky-700 dark:text-sky-300"
+          >
+            <Globe className="h-3 w-3 shrink-0" />
+            <span>
+              Live Web ({context.webSearch?.resultCount ?? webCitations.length})
+              {context.webSearch?.provider ? ` · ${context.webSearch.provider}` : ""}
+            </span>
+          </div>
+        )}
+
         {/* Memories */}
         {context.memories.map((m, i) => (
           <button
@@ -43,21 +89,33 @@ export function ContextChips({ context }: { context: ChatContext | null }) {
           </button>
         ))}
 
-        {/* Clickable Rich Document Citations */}
+        {/* Clickable Rich Document & Web Citations */}
         {context.citations.map((c, i) => {
+          const isWeb = c.source_type === "web" || /^https?:\/\//i.test(c.url || "");
+          const host = isWeb ? extractHostname(c.url) : "";
           const confidence = Math.round((c.score || c.similarity || 0.85) * 100);
           return (
             <button
               key={`c-${i}`}
               type="button"
+              title={c.url || c.file_name}
               onClick={() => setActiveCitation(c)}
               className="group flex items-center gap-1.5 rounded-lg border border-emerald-500/25 bg-emerald-500/5 px-2.5 py-1 text-[11px] font-medium text-[var(--text)] transition-all hover:border-emerald-500 hover:bg-emerald-500/10 hover:shadow-sm"
             >
-              <FileText className="h-3 w-3 text-emerald-500" />
-              <span className="truncate max-w-[160px]">{c.file_name}</span>
+              {isWeb ? (
+                <Globe className="h-3 w-3 text-emerald-500 shrink-0" />
+              ) : (
+                <FileText className="h-3 w-3 text-emerald-500 shrink-0" />
+              )}
+              <span className="truncate max-w-[150px]">{c.file_name}</span>
+              {host && (
+                <span className="hidden sm:inline text-[10px] text-[var(--muted)] truncate max-w-[110px]">
+                  ({host})
+                </span>
+              )}
               {c.page_number != null && (
                 <span className="text-emerald-600 dark:text-emerald-400 font-mono text-[10px]">
-                  p.{c.page_number}
+                  {isWeb ? `[${c.page_number}]` : `p.${c.page_number}`}
                 </span>
               )}
               <span className="rounded bg-emerald-500/10 px-1 py-0.5 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
@@ -77,14 +135,18 @@ export function ContextChips({ context }: { context: ChatContext | null }) {
                 <FileText className="h-3.5 w-3.5" />
               </span>
               <span className="text-xs font-semibold uppercase tracking-wider text-emerald-500">
-                Grounded Citation Source
+                {activeCitation?.source_type === "web" || /^https?:\/\//i.test(activeCitation?.url || "")
+                  ? "Live Web Citation Source"
+                  : "Grounded Citation Source"}
               </span>
             </div>
             <DialogTitle className="font-heading text-lg font-bold text-[var(--text)] truncate">
               {activeCitation?.file_name}
             </DialogTitle>
             <DialogDescription className="text-xs text-[var(--muted)]">
-              Retrieved from pgvector 1536-dim document embeddings matching your prompt.
+              {activeCitation?.url && /^https?:\/\//i.test(activeCitation.url)
+                ? activeCitation.url
+                : "Retrieved from pgvector 1536-dim document embeddings matching your prompt."}
             </DialogDescription>
           </DialogHeader>
 
@@ -94,7 +156,7 @@ export function ContextChips({ context }: { context: ChatContext | null }) {
               <div className="flex flex-wrap gap-2 text-xs">
                 {activeCitation.page_number != null && (
                   <Badge variant="outline" className="border-[var(--border)] bg-[var(--surface2)] text-[var(--text)] text-xs">
-                    Page: {activeCitation.page_number}
+                    {activeCitation.source_type === "web" ? `Source #${activeCitation.page_number}` : `Page: ${activeCitation.page_number}`}
                   </Badge>
                 )}
                 <Badge variant="outline" className="border-[var(--border)] bg-[var(--surface2)] text-[var(--text)] text-xs">
@@ -108,10 +170,10 @@ export function ContextChips({ context }: { context: ChatContext | null }) {
               {/* Verbatim Excerpt */}
               <div className="space-y-1.5">
                 <label className="text-xs font-semibold text-[var(--muted)] uppercase tracking-wider">
-                  Verbatim Document Excerpt
+                  Verbatim Excerpt
                 </label>
                 <div className="rounded-xl border border-[var(--border)] bg-[var(--surface2)] p-4 font-mono text-xs text-[var(--text)] leading-relaxed whitespace-pre-wrap max-h-60 overflow-y-auto">
-                  {activeCitation.snippet || "Full passage matched in vector index."}
+                  {activeCitation.snippet || "Full passage matched in index."}
                 </div>
               </div>
 
@@ -127,18 +189,30 @@ export function ContextChips({ context }: { context: ChatContext | null }) {
                   {copied ? "Copied" : "Copy Excerpt"}
                 </Button>
 
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => {
-                    setActiveCitation(null);
-                    navigate("/dashboard/knowledge");
-                  }}
-                  className="gap-1 text-xs text-[var(--accent)] hover:underline"
-                >
-                  <ExternalLink className="h-3.5 w-3.5" />
-                  View Knowledge Base
-                </Button>
+                {activeCitation.url && /^https?:\/\//i.test(activeCitation.url) ? (
+                  <a
+                    href={activeCitation.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent)] hover:underline"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    Open Source URL
+                  </a>
+                ) : (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      setActiveCitation(null);
+                      navigate("/dashboard/knowledge");
+                    }}
+                    className="gap-1 text-xs text-[var(--accent)] hover:underline"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    View Knowledge Base
+                  </Button>
+                )}
               </div>
             </div>
           )}

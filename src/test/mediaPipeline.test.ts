@@ -15,9 +15,13 @@ import {
 import { GEMINI_HYBRID_MODEL } from "../../server/geminiClient";
 import {
   clearGeneratedMediaCache,
+  clearMediaQuotaCooldown,
   dispatchMediaToolCall,
+  isDailyQuotaExhaustedError,
+  isRetryableGeminiMediaError,
   normalizeMediaList,
   resolveTieredMediaForQuery,
+  shouldAttemptMediaRouting,
   storeGeneratedMedia,
   type MediaAttachment,
 } from "../../server/mediaTools";
@@ -542,4 +546,95 @@ describe("Tiered Rich Media Backend & /api/mcp/media Security Pipeline", () => {
     expect(bodyText).toContain("Text response delivered cleanly.");
     expect(bodyText).toContain("data: [DONE]");
   });
+
+  it("gates media routing with shouldAttemptMediaRouting so plain text/code/web turns do not waste Gemini quota", () => {
+    // Plain text, coding, and web-search prompts should skip media routing
+    expect(shouldAttemptMediaRouting("Explain JavaScript closures with a quick example", "default")).toBe(false);
+    expect(shouldAttemptMediaRouting("What is the latest TypeScript 5.8 release notes?", "default")).toBe(false);
+    expect(shouldAttemptMediaRouting("Write a binary search function in TypeScript", "default")).toBe(false);
+
+    // Explicit image generation, visual media hints, or matching local workspace files should run routing
+    expect(shouldAttemptMediaRouting("Draw a minimalist cloud architecture diagram", "default")).toBe(true);
+    expect(shouldAttemptMediaRouting("Show me a screenshot of the dashboard layout", "default")).toBe(true);
+    expect(shouldAttemptMediaRouting("Please reference sample.png from the project", "default")).toBe(true);
+    expect(shouldAttemptMediaRouting("Inspect clip.mp4", "default")).toBe(true);
+  });
+
+  it("does not retry or emit raw stderr logs on Free Tier daily 429 quota exhaustion and preserves Tier 1 MCP media", async () => {
+    clearMediaQuotaCooldown();
+    const sleepSpy = vi.fn(async () => {});
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      const dailyQuotaErr = Object.assign(
+        new Error(
+          JSON.stringify({
+            error: {
+              code: 429,
+              message:
+                "You exceeded your current quota... Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 20, model: gemini-4-hydrogen, description: Generate content requests per day limit exceeded on Free Tier. Please retry in 11h3m8s.",
+              status: "RESOURCE_EXHAUSTED",
+              details: [
+                {
+                  "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                  violations: [
+                    {
+                      quotaMetric:
+                        "generativelanguage.googleapis.com/generate_content_free_tier_requests",
+                      quotaId: "GenerateRequestsPerDayPerProjectPerModel-FreeTier",
+                    },
+                  ],
+                },
+                {
+                  "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                  retryDelay: "39788s",
+                },
+              ],
+            },
+          })
+        ),
+        { status: 429 }
+      );
+
+      // Daily quota errors must NOT trigger retries, while generic transient 429 still retries
+      expect(isDailyQuotaExhaustedError(dailyQuotaErr)).toBe(true);
+      expect(isRetryableGeminiMediaError(dailyQuotaErr)).toBe(false);
+      expect(
+        isRetryableGeminiMediaError(Object.assign(new Error("RESOURCE_EXHAUSTED"), { status: 429 }))
+      ).toBe(true);
+
+      const generateContentSpy = vi.fn().mockRejectedValue(dailyQuotaErr);
+      const dailyLimitedAi = {
+        models: { generateContent: generateContentSpy },
+      } as unknown as GoogleGenAI;
+
+      const statusEvents: Array<{ phase: string; statusCode?: number; preservedTier1Count?: number }> =
+        [];
+
+      const result = await resolveTieredMediaForQuery({
+        query: "Please attach clip.mp4 from assets",
+        workspaceId: "default",
+        aiClient: dailyLimitedAi,
+        retryOptions: { maxRetries: 2, baseDelayMs: 10, sleep: sleepSpy },
+        onStatus: (evt) => statusEvents.push(evt),
+      });
+
+      // Only 1 attempt (no pointless backoff retries) and zero sleep calls
+      expect(generateContentSpy).toHaveBeenCalledTimes(1);
+      expect(sleepSpy).not.toHaveBeenCalled();
+
+      // No raw ApiError stderr spam that would trigger monitor false-positives
+      expect(warnSpy).not.toHaveBeenCalled();
+      expect(errorSpy).not.toHaveBeenCalled();
+
+      // Preserves matching Tier 1 MCP asset and reports clean degraded status
+      expect(result.some((m) => m.title === "clip.mp4" && m.source === "mcp")).toBe(true);
+      expect(statusEvents.some((e) => e.phase === "degraded" && e.statusCode === 429)).toBe(true);
+    } finally {
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
 });
+

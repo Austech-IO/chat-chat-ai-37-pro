@@ -101,7 +101,32 @@ export function extractGeminiErrorStatus(err: unknown): number | undefined {
   return undefined;
 }
 
+export function isDailyQuotaExhaustedError(err: unknown): boolean {
+  const msg =
+    err instanceof Error
+      ? err.message
+      : typeof err === "string"
+      ? err
+      : JSON.stringify(err || "");
+  if (!msg) return false;
+  if (
+    /GenerateRequestsPerDay|PerDayPerProject|free_tier_requests|limit exceeded on Free Tier|per day limit/i.test(
+      msg
+    )
+  ) {
+    return true;
+  }
+  const delayMatch = /"retryDelay"\s*:\s*"(\d+)s"/i.exec(msg);
+  if (delayMatch && Number(delayMatch[1]) >= 60) {
+    return true;
+  }
+  return false;
+}
+
 export function isRetryableGeminiMediaError(err: unknown): boolean {
+  if (isDailyQuotaExhaustedError(err)) {
+    return false;
+  }
   const status = extractGeminiErrorStatus(err);
   return status === 503 || status === 429;
 }
@@ -206,8 +231,16 @@ export function getGeneratedMedia(id: string): GeneratedMediaEntry | null {
   return generatedMediaCache.get(id) || null;
 }
 
+const DAILY_QUOTA_COOLDOWN_MS = 5 * 60 * 1000;
+const dailyQuotaCooldownUntil = new Map<string, number>();
+
+export function clearMediaQuotaCooldown(): void {
+  dailyQuotaCooldownUntil.clear();
+}
+
 export function clearGeneratedMediaCache(): void {
   generatedMediaCache.clear();
+  dailyQuotaCooldownUntil.clear();
 }
 
 export function extractYouTubeVideoId(url: string): string | null {
@@ -394,6 +427,37 @@ export function detectImageGenerationIntent(query: string): DetectedImageIntent 
     prompt: trimmed,
     aspectRatio,
   };
+}
+
+const MEDIA_ROUTING_HINT_REGEX =
+  /\b(?:image|images|picture|pictures|pic|pics|photo|photos|photograph|photographs|illustration|drawing|painting|artwork|logo|icon|wallpaper|banner|avatar|portrait|poster|sticker|thumbnail|diagram|flowchart|wireframe|mockup|screenshot|screenshots|video|videos|clip|clips|youtube|youtu\.be|mp4|webm|mov|png|jpg|jpeg|webp|gif|svg|attach\s+media|show\s+me\s+(?:a|an|the)|visualize|illustrate|draw|sketch|paint|render)\b/i;
+
+/**
+ * Returns true only when the user query plausibly needs visual media attachment
+ * or matches existing local MCP media files, avoiding unnecessary Gemini media-router
+ * API calls on plain text, coding, or web-search turns.
+ */
+export function shouldAttemptMediaRouting(
+  query: string,
+  workspaceId = "default"
+): boolean {
+  const trimmed = query.trim();
+  if (!trimmed) return false;
+
+  if (detectImageGenerationIntent(trimmed).isImageIntent) {
+    return true;
+  }
+
+  if (MEDIA_ROUTING_HINT_REGEX.test(trimmed)) {
+    return true;
+  }
+
+  const localMatches = mcpFindMediaFromWorkspace({
+    query: trimmed,
+    limit: 1,
+    workspaceId,
+  });
+  return localMatches.length > 0;
 }
 
 export interface InterceptedImageToolCall {
@@ -638,15 +702,46 @@ export function interceptRawImageToolCall(text: string): {
  * does not leak into the chat stream before interception. Normal prose and typed code
  * blocks pass through immediately.
  */
-export function createToolCallStreamFilter(onSafeChunk: (chunk: string) => void): {
+export type StreamToolInterceptor = (text: string) => {
+  cleanedText: string;
+  matched: boolean;
+};
+
+export function createToolCallStreamFilter(
+  onSafeChunk: (chunk: string) => void,
+  extraInterceptors: StreamToolInterceptor[] = []
+): {
   push: (token: string) => void;
   flush: () => void;
 } {
   let pending = "";
   let inSuspiciousBlock = false;
 
+  const runInterceptors = (
+    input: string
+  ): { matched: boolean; cleanedText: string } => {
+    let working = input;
+    let matchedAny = false;
+
+    const imgRes = interceptRawImageToolCall(working);
+    if (imgRes.toolCalls.length > 0) {
+      matchedAny = true;
+      working = imgRes.cleanedText;
+    }
+
+    for (const interceptor of extraInterceptors) {
+      const extraRes = interceptor(working);
+      if (extraRes.matched) {
+        matchedAny = true;
+        working = extraRes.cleanedText;
+      }
+    }
+
+    return { matched: matchedAny, cleanedText: working };
+  };
+
   const isToolJsonKeywordHint = (buf: string): boolean =>
-    /^\s*(?:```(?:json)?\s*)?(?:<tool_call>|\{\s*"(?:name|tool|tool_name|recipient_name|function|prompt|arguments|parameters)")/i.test(
+    /^\s*(?:```(?:json)?\s*)?(?:<tool_call>|\{\s*"(?:name|tool|tool_name|recipient_name|function|prompt|query|arguments|parameters)")/i.test(
       buf
     );
 
@@ -691,21 +786,21 @@ export function createToolCallStreamFilter(onSafeChunk: (chunk: string) => void)
         }
       }
 
-      // Wait until block closes or exceeds safety cap (1600 chars) without looking like a tool call
+      // Wait until block closes or exceeds safety cap without looking like a tool call
       const hasClosingTag =
         /<\/tool_call>/i.test(pending) ||
         (pending.startsWith("```") && pending.indexOf("```", 3) !== -1) ||
         (pending.trimStart().startsWith("{") && findBalancedJsonObjects(pending).length > 0);
 
       if (hasClosingTag) {
-        const res = interceptRawImageToolCall(pending);
-        if (res.toolCalls.length > 0) {
+        const res = runInterceptors(pending);
+        if (res.matched) {
           if (res.cleanedText) onSafeChunk(res.cleanedText);
           pending = "";
           inSuspiciousBlock = false;
           return;
         }
-        // Not an image tool call -> flush safely
+        // Not an intercepted tool call -> flush safely
         onSafeChunk(pending);
         pending = "";
         inSuspiciousBlock = false;
@@ -720,8 +815,8 @@ export function createToolCallStreamFilter(onSafeChunk: (chunk: string) => void)
     },
     flush() {
       if (!pending) return;
-      const res = interceptRawImageToolCall(pending);
-      if (res.toolCalls.length > 0) {
+      const res = runInterceptors(pending);
+      if (res.matched) {
         if (res.cleanedText) onSafeChunk(res.cleanedText);
       } else {
         onSafeChunk(pending);
@@ -1002,9 +1097,12 @@ export async function generateImageAsset(opts: {
       const buffer = Buffer.from(part.inlineData.data, "base64");
       const title = opts.title?.trim() || cleanPrompt.slice(0, 72);
       const id = storeGeneratedMedia({ buffer, mimeType, title });
+      const url = process.env.VERCEL
+        ? `data:${mimeType};base64,${part.inlineData.data}`
+        : `/api/media/generated/${id}`;
       imageAttachment = {
         type: "image",
-        url: `/api/media/generated/${id}`,
+        url,
         title,
         source: "generated",
         mimeType,
@@ -1370,30 +1468,61 @@ User query: ${opts.query}`;
   try {
     let response;
     let usedFallbackModel: string | undefined;
-    try {
-      response = await invokeRouterWithModel(GEMINI_HYBRID_MODEL);
-    } catch (primaryErr) {
-      if (
-        fallbackModel &&
-        fallbackModel !== GEMINI_HYBRID_MODEL &&
-        isGeminiUnavailable503(primaryErr) &&
-        !opts.signal?.aborted
-      ) {
-        console.warn(
-          `[mediaTools] Primary media model '${GEMINI_HYBRID_MODEL}' unavailable (503); falling back to '${fallbackModel}'.`
-        );
+    const primaryOnCooldown =
+      !opts.aiClient &&
+      (dailyQuotaCooldownUntil.get(GEMINI_HYBRID_MODEL) ?? 0) > Date.now();
+
+    if (primaryOnCooldown) {
+      if (fallbackModel && fallbackModel !== GEMINI_HYBRID_MODEL && !opts.signal?.aborted) {
         usedFallbackModel = fallbackModel;
-        opts.onStatus?.({
-          phase: "fallback",
-          stage: "router",
-          model: GEMINI_HYBRID_MODEL,
-          fallbackModel,
-          statusCode: 503,
-          message: `Primary media model (${GEMINI_HYBRID_MODEL}) remained 503 — falling back to ${fallbackModel}…`,
-        });
         response = await invokeRouterWithModel(fallbackModel);
       } else {
-        throw primaryErr;
+        const preserved = findMatchingTier1Media();
+        opts.onStatus?.({
+          phase: "degraded",
+          stage: "router",
+          model: GEMINI_HYBRID_MODEL,
+          statusCode: 429,
+          preservedTier1Count: preserved.length,
+          message:
+            preserved.length > 0
+              ? `Gemini daily quota reached; preserved ${preserved.length} local MCP media item(s).`
+              : "Gemini media router skipped (daily quota limit active); text response unaffected.",
+        });
+        return preserved;
+      }
+    } else {
+      try {
+        response = await invokeRouterWithModel(GEMINI_HYBRID_MODEL);
+      } catch (primaryErr) {
+        const dailyExhausted = isDailyQuotaExhaustedError(primaryErr);
+        if (dailyExhausted && !opts.aiClient) {
+          dailyQuotaCooldownUntil.set(
+            GEMINI_HYBRID_MODEL,
+            Date.now() + DAILY_QUOTA_COOLDOWN_MS
+          );
+        }
+
+        if (
+          fallbackModel &&
+          fallbackModel !== GEMINI_HYBRID_MODEL &&
+          (isGeminiUnavailable503(primaryErr) || dailyExhausted) &&
+          !opts.signal?.aborted
+        ) {
+          const reasonStatus = dailyExhausted ? 429 : 503;
+          usedFallbackModel = fallbackModel;
+          opts.onStatus?.({
+            phase: "fallback",
+            stage: "router",
+            model: GEMINI_HYBRID_MODEL,
+            fallbackModel,
+            statusCode: reasonStatus,
+            message: `Primary media model (${GEMINI_HYBRID_MODEL}) returned ${reasonStatus} — falling back to ${fallbackModel}…`,
+          });
+          response = await invokeRouterWithModel(fallbackModel);
+        } else {
+          throw primaryErr;
+        }
       }
     }
 
@@ -1439,7 +1568,6 @@ User query: ${opts.query}`;
       } catch (toolErr) {
         toolErrored = true;
         lastToolErr = toolErr;
-        console.warn(`[mediaTools] Tool '${name}' failed cleanly:`, toolErr);
       }
     }
 
@@ -1468,10 +1596,20 @@ User query: ${opts.query}`;
 
     return normalized;
   } catch (err) {
-    console.warn("[mediaTools] Tiered media routing skipped after non-fatal error:", err);
     if (opts.signal?.aborted) return [];
     const preserved = findMatchingTier1Media();
     const statusCode = extractGeminiErrorStatus(err);
+    const dailyExhausted = isDailyQuotaExhaustedError(err);
+    if (dailyExhausted && !opts.aiClient) {
+      dailyQuotaCooldownUntil.set(
+        GEMINI_HYBRID_MODEL,
+        Date.now() + DAILY_QUOTA_COOLDOWN_MS
+      );
+    }
+    if (statusCode !== 429 && statusCode !== 503) {
+      const shortMsg = err instanceof Error ? err.message : String(err);
+      console.info(`[mediaTools] Tiered media routing skipped cleanly: ${shortMsg}`);
+    }
     opts.onStatus?.({
       phase: "degraded",
       stage: "router",
@@ -1482,6 +1620,8 @@ User query: ${opts.query}`;
       message:
         preserved.length > 0
           ? `Media routing unavailable (${statusCode ?? "error"}); preserved ${preserved.length} local MCP media item(s).`
+          : dailyExhausted
+          ? "Gemini free-tier daily media quota reached; text response unaffected."
           : `Media attachments skipped (${statusCode ?? "unavailable"}); text response unaffected.`,
     });
     return preserved;

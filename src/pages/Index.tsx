@@ -16,7 +16,7 @@ import {
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { useToast } from "@/hooks/use-toast";
-import { supabase, getFunctionUrl, getFunctionHeaders } from "@/integrations/supabase/client";
+import { SUPABASE_URL, supabase, getFunctionUrl, getFunctionHeaders } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
 import { useConversations } from "@/hooks/useConversations";
 import { useDailyUsage } from "@/hooks/useDailyUsage";
@@ -469,17 +469,22 @@ export default function Index() {
       justCreatedConvIdRef.current = convId;
     }
 
-    try {
-      await supabase.from("messages").insert({
-        conversation_id: convId,
-        role: "user",
-        content: text,
-        model: selectedModel === "Auto" ? "google/gemini-3-flash-preview" : selectedModel,
-        mode: devMode ? "dev" : "regular",
-        tone,
-      });
-    } catch {
-      // ignore
+    const isPlaceholderSupabase =
+      !SUPABASE_URL || SUPABASE_URL.includes("placeholder-project.supabase.co");
+
+    if (!isPlaceholderSupabase) {
+      try {
+        await supabase.from("messages").insert({
+          conversation_id: convId,
+          role: "user",
+          content: text,
+          model: selectedModel === "Auto" ? "google/gemini-3-flash-preview" : selectedModel,
+          mode: devMode ? "dev" : "regular",
+          tone,
+        });
+      } catch {
+        // ignore
+      }
     }
 
     // Check if local RAG has an active codebase index or if user referenced code/architecture
@@ -532,13 +537,47 @@ export default function Index() {
     }
 
     const setContext = (ctx: ChatContext) => {
-      assistantContextRef.current = ctx;
+      const prevCtx = assistantContextRef.current;
+      const merged: ChatContext = prevCtx
+        ? {
+            memories: [
+              ...prevCtx.memories,
+              ...ctx.memories.filter(
+                (m) => !prevCtx.memories.some((existing) => existing.title === m.title)
+              ),
+            ],
+            citations: [
+              ...prevCtx.citations,
+              ...ctx.citations.filter(
+                (c) =>
+                  !prevCtx.citations.some(
+                    (existing) =>
+                      existing.id === c.id ||
+                      (c.url && existing.url && existing.url === c.url)
+                  )
+              ),
+            ],
+            webSearch:
+              ctx.webSearch || prevCtx.webSearch
+                ? {
+                    ...(prevCtx.webSearch || {}),
+                    ...(ctx.webSearch || {}),
+                    query: ctx.webSearch?.query || prevCtx.webSearch?.query || "",
+                    provider: ctx.webSearch?.provider || prevCtx.webSearch?.provider,
+                    resultCount:
+                      ctx.webSearch?.resultCount ?? prevCtx.webSearch?.resultCount,
+                    status: ctx.webSearch?.status ?? prevCtx.webSearch?.status ?? "success",
+                  }
+                : undefined,
+          }
+        : ctx;
+      assistantContextRef.current = merged;
       setMessages((prev) => {
         const last = prev[prev.length - 1];
         if (last?.role === "assistant") {
-          return prev.map((m, i) => (i === prev.length - 1 ? { ...m, context: ctx } : m));
+          return prev.map((m, i) => (i === prev.length - 1 ? { ...m, context: merged } : m));
         }
-        return [...prev, { role: "assistant", content: "", context: ctx }];
+        return [...prev, { role: "assistant", content: "", context: merged }];
       });
     };
 
@@ -574,20 +613,31 @@ export default function Index() {
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
-    // HYBRID GEMINI / REMOTE OPENCODE / LOCAL OLLAMA + MCP PIPELINE
+    // HYBRID GEMINI / REMOTE OPENCODE / LOCAL OLLAMA + MCP + LIVE WEB SEARCH PIPELINE
     const isTargetLocalOllama =
       isOllamaSelection(selectedModel) ||
       providerCatalog.localModels.some(
         (m) => m.id === selectedModel || m.label === selectedModel
       );
-    const shouldUseHybridMcp =
+    const isGeminiOrHybridSelection =
+      selectedModel === "Auto" ||
       selectedModel === "gemini/hybrid-mcp" ||
+      selectedModel.startsWith("google/") ||
+      selectedModel.toLowerCase().startsWith("gemini");
+    const isCloudThirdPartySelection =
       selectedModel === "opencode/big-pickle" ||
+      selectedModel.startsWith("deepseek/") ||
+      selectedModel.startsWith("anthropic/") ||
+      selectedModel.startsWith("openai/") ||
+      selectedModel.startsWith("x-ai/") ||
+      selectedModel.startsWith("qwen-") ||
+      selectedModel.startsWith("or:");
+    const shouldUseHybridMcp =
+      isGeminiOrHybridSelection ||
+      isCloudThirdPartySelection ||
       isTargetLocalOllama ||
-      (selectedModel === "Auto" &&
-        (explicitImagePrompt ||
-          Boolean(localRag.index && localRag.index.chunks.length > 0) ||
-          Boolean(localRag.hybridStatus?.online && localRag.hybridStatus?.geminiConfigured)));
+      isPlaceholderSupabase ||
+      localRag.hybridStatus?.online !== false;
 
     if (shouldUseHybridMcp) {
       try {
@@ -596,9 +646,9 @@ export default function Index() {
         }
 
         const explicitHybridModel =
-          selectedModel === "opencode/big-pickle" || isTargetLocalOllama
-            ? selectedModel
-            : undefined;
+          selectedModel === "Auto" || selectedModel === "gemini/hybrid-mcp"
+            ? undefined
+            : selectedModel;
 
         const handleMediaStatus = (status: MediaStatusEvent) => {
           setMediaRetryStatus(status);
@@ -665,13 +715,13 @@ export default function Index() {
           return;
         }
 
-        if (finalAnswer) {
+        if (finalAnswer && !isPlaceholderSupabase) {
           try {
             await supabase.from("messages").insert({
               conversation_id: convId,
               role: "assistant",
               content: finalAnswer,
-              model: "gemini-4-hydrogen",
+              model: explicitHybridModel || "gemini-4-hydrogen",
               mode: devMode ? "dev" : "regular",
             });
           } catch {

@@ -1,0 +1,13 @@
+name = "austech-web-search-proxy"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+# Optional self-hosted SearXNG endpoint (if omitted, uses DuckDuckGo HTML/Lite):
+# SEARXNG_URL = "https://searx.example.com"
+
+# Configure sensitive secrets with `wrangler secret put` (never commit secrets here):
+#   wrangler secret put API_KEY
+# Optional Cloudflare Browser Rendering fallback:
+#   wrangler secret put CF_ACCOUNT_ID
+#   wrangler secret put CF_API_TOKEN

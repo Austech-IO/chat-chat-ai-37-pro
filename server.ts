@@ -36,16 +36,19 @@ import {
   isValidImageAspectRatio,
   normalizeMediaList,
   resolveTieredMediaForQuery,
+  shouldAttemptMediaRouting,
   type MediaAttachment,
   type MediaStatusEvent,
 } from "./server/mediaTools";
 import {
   getBigPickleConfig,
   getOllamaConfig,
+  getOpenRouterConfig,
   getRemoteProviders,
   isBigPickleModel,
   isOllamaEmbeddingModel,
   isOllamaModel,
+  isOpenRouterCloudModel,
   resolveOllamaWireModel,
 } from "./server/providerConfig";
 import {
@@ -53,12 +56,28 @@ import {
   streamBigPickleChatCompletions,
 } from "./server/bigPickleClient";
 import {
+  OpenRouterProviderError,
+  streamOpenRouterChatCompletions,
+} from "./server/openrouterClient";
+import {
   OllamaProviderError,
   generateOllamaEmbedding,
   getCachedDiscoveredOllamaModelNames,
   listOllamaModels,
   streamOllamaChat,
 } from "./server/ollamaClient";
+import {
+  WebSearchClientError,
+  checkWebSearchWorkerHealth,
+  detectWebSearchIntent,
+  getWebSearchConfig,
+  performLiveWebSearch,
+  prependLiveDateAndRules,
+  toWebChatCitations,
+  type WebSearchHealthStatus,
+  type WebSearchResult,
+  type WebSearchSource,
+} from "./server/webSearchClient";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -137,8 +156,11 @@ export interface CreateAppServerOptions {
   mediaResolver?: typeof resolveTieredMediaForQuery;
   imageGenerator?: typeof generateImageAsset;
   bigPickleRunner?: typeof streamBigPickleChatCompletions;
+  openRouterRunner?: typeof streamOpenRouterChatCompletions;
   ollamaRunner?: typeof streamOllamaChat;
   ollamaTagsLister?: typeof listOllamaModels;
+  webSearchRunner?: typeof performLiveWebSearch;
+  webSearchHealthChecker?: () => Promise<WebSearchHealthStatus>;
 }
 
 export async function createAppServer(options: CreateAppServerOptions = {}) {
@@ -148,8 +170,10 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
   const resolveMedia = options.mediaResolver ?? resolveTieredMediaForQuery;
   const generateImage = options.imageGenerator ?? generateImageAsset;
   const runBigPickle = options.bigPickleRunner ?? streamBigPickleChatCompletions;
+  const runOpenRouter = options.openRouterRunner ?? streamOpenRouterChatCompletions;
   const runOllama = options.ollamaRunner ?? streamOllamaChat;
   const listOllamaTags = options.ollamaTagsLister ?? listOllamaModels;
+  const runWebSearch = options.webSearchRunner ?? performLiveWebSearch;
 
   // Basic security and json middleware
   app.use((_req, res, next) => {
@@ -161,9 +185,13 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
   app.use(express.json({ limit: "25mb" }));
 
   // Health check API route
-  app.get("/api/health", (_req: Request, res: Response) => {
+  app.get("/api/health", async (_req: Request, res: Response) => {
     const workspace = getMcpWorkspace();
     const ollamaCfg = getOllamaConfig();
+    const webSearchCfg = getWebSearchConfig();
+    const webSearchStatus = options.webSearchHealthChecker
+      ? await options.webSearchHealthChecker()
+      : await checkWebSearchWorkerHealth();
     res.json({
       status: "ok",
       uptime: process.uptime(),
@@ -172,12 +200,94 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
       geminiConfigured: isGeminiConfigured(),
       geminiModel: GEMINI_HYBRID_MODEL,
       bigPickleConfigured: getBigPickleConfig().configured,
+      openRouterConfigured: getOpenRouterConfig().configured,
       ollamaBaseUrl: ollamaCfg.baseUrl,
       ollamaDefaultModel: ollamaCfg.defaultModel,
       ollamaEmbedModel: ollamaCfg.embedModel,
+      webSearchConfigured: webSearchCfg.configured,
+      webSearchWorkerUrl: webSearchCfg.workerUrl,
+      webSearchStatus,
       mcpSparksActive: Boolean(workspace),
     });
   });
+
+  // Live Web Search & Markdown Reader Proxy Routes
+  const handleWebSearchRequest = async (req: Request, res: Response) => {
+    try {
+      const rawQuery =
+        req.method === "GET"
+          ? req.query.q ?? req.query.query
+          : (req.body as { query?: unknown; q?: unknown } | undefined)?.query ??
+            (req.body as { query?: unknown; q?: unknown } | undefined)?.q;
+      const query = typeof rawQuery === "string" ? rawQuery.trim() : "";
+      if (!query) {
+        res.status(400).json({
+          error: {
+            code: "WEB_SEARCH_QUERY_REQUIRED",
+            title: "Query Required",
+            message: "Provide a non-empty 'query' (or 'q') parameter.",
+          },
+        });
+        return;
+      }
+
+      const rawLimit =
+        req.method === "GET"
+          ? req.query.limit
+          : (req.body as { limit?: unknown } | undefined)?.limit;
+      const rawTopK =
+        req.method === "GET"
+          ? req.query.readTopK ?? req.query.read_top_k
+          : (req.body as { readTopK?: unknown; read_top_k?: unknown } | undefined)?.readTopK ??
+            (req.body as { readTopK?: unknown; read_top_k?: unknown } | undefined)?.read_top_k;
+
+      const parsedLimit = Number(rawLimit);
+      const limit =
+        Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(parsedLimit, 15) : 5;
+      const parsedTopK = Number(rawTopK);
+      const readTopK =
+        rawTopK !== undefined && Number.isFinite(parsedTopK) && parsedTopK >= 0
+          ? Math.min(parsedTopK, limit)
+          : 3;
+
+      const abortController = new AbortController();
+      res.on("close", () => {
+        if (!res.writableEnded) {
+          abortController.abort();
+        }
+      });
+
+      const result = await runWebSearch(query, limit, readTopK, {
+        signal: abortController.signal,
+      });
+
+      res.json({
+        ok: true,
+        ...result,
+      });
+    } catch (err) {
+      if (err instanceof WebSearchClientError) {
+        res.status(err.status).json({
+          error: {
+            code: err.code,
+            title: err.title,
+            message: err.message,
+          },
+        });
+        return;
+      }
+      res.status(502).json({
+        error: {
+          code: "WEB_SEARCH_FAILED",
+          title: "Web Search Error",
+          message: err instanceof Error ? err.message : "Live web search failed.",
+        },
+      });
+    }
+  };
+
+  app.get("/api/web-search", handleWebSearchRequest);
+  app.post("/api/web-search", handleWebSearchRequest);
 
   // Unified Provider Registry (Remote providers + live-discovered Local Ollama chat models, cleanly separated)
   app.get("/api/providers", async (req: Request, res: Response) => {
@@ -585,7 +695,7 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
   });
 
   // Hybrid Gemini + MCP, Remote OpenCode & Local Ollama Inference Endpoint (SSE Streaming + Rich Media)
-  app.post("/api/gemini/hybrid", async (req: Request, res: Response) => {
+  const handleHybridChatRequest = async (req: Request, res: Response) => {
     const body = req.body as {
       query?: string;
       messages?: HybridConversationMessage[];
@@ -612,6 +722,8 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
     const discoveredNames = getCachedDiscoveredOllamaModelNames();
     const targetIsOllama = isOllamaModel(body.model, discoveredNames);
     const targetIsBigPickle = !targetIsOllama && isBigPickleModel(body.model);
+    const targetIsCloudOpenRouter =
+      !targetIsOllama && !targetIsBigPickle && isOpenRouterCloudModel(body.model);
     const allowFallback = body.fallback !== false;
     const fallbackTargetsOllama = Boolean(
       body.fallbackModel &&
@@ -649,18 +761,23 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
       }
     }
 
-    const systemInstruction = buildMcpHybridSystemInstruction({
+    let systemInstruction = buildMcpHybridSystemInstruction({
       workspace,
       retrievals,
       explicitFiles,
       mode: body.mode,
       tone: body.tone,
     });
+    systemInstruction = prependLiveDateAndRules(
+      `${systemInstruction}\n\nAlways verify time-sensitive facts against live web search context when provided or invoke the web_search tool when needed.`,
+      false
+    );
 
     const hasCustomTestRunners = Boolean(
       options.streamHybridRunner ||
         options.mediaResolver ||
         options.bigPickleRunner ||
+        options.openRouterRunner ||
         options.ollamaRunner
     );
 
@@ -674,6 +791,26 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
               title: "Big Pickle API Key Required",
               message:
                 "BIG_PICKLE_API_KEY is missing on the server. Set BIG_PICKLE_API_KEY in your environment or switch to Gemini 4 Hydrogen or a Local Ollama model.",
+            },
+          });
+          return;
+        }
+      }
+    } else if (targetIsCloudOpenRouter) {
+      const orCfg = getOpenRouterConfig();
+      if (!options.openRouterRunner && !orCfg.configured) {
+        if (
+          !(
+            allowFallback &&
+            (isGeminiConfigured() || options.streamHybridRunner || fallbackTargetsOllama)
+          )
+        ) {
+          res.status(503).json({
+            error: {
+              code: "OPENROUTER_NOT_CONFIGURED",
+              title: "OpenRouter API Key Required",
+              message:
+                "OPENROUTER_API_KEY is missing on the server. Add OPENROUTER_API_KEY in your environment or switch to Gemini 4 Hydrogen, Big Pickle, or a Local Ollama model.",
             },
           });
           return;
@@ -719,6 +856,61 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
     };
 
     const imageIntent = detectImageGenerationIntent(query);
+    const webSearchIntent = detectWebSearchIntent(query, history);
+    const shouldPreSearchWeb = !imageIntent.isImageIntent && webSearchIntent.isWebSearchIntent;
+
+    let webSources: WebSearchSource[] = [];
+    let webSearchStatusInfo: {
+      status: "success" | "failed";
+      query: string;
+      provider?: string;
+      resultCount?: number;
+      error?: string;
+    } | null = null;
+
+    if (shouldPreSearchWeb && !abortController.signal.aborted) {
+      try {
+        const preSearch = await runWebSearch(webSearchIntent.searchQuery, 5, 3, {
+          signal: abortController.signal,
+        });
+        webSources = preSearch.sources;
+        if (preSearch.sources.length > 0) {
+          webSearchStatusInfo = {
+            status: "success",
+            query: webSearchIntent.searchQuery,
+            provider: preSearch.provider,
+            resultCount: preSearch.sources.length,
+          };
+          systemInstruction = prependLiveDateAndRules(
+            `${systemInstruction}\n\n${preSearch.contextBlock}`,
+            true
+          );
+        } else {
+          webSearchStatusInfo = {
+            status: "failed",
+            query: webSearchIntent.searchQuery,
+            provider: preSearch.provider,
+            resultCount: 0,
+            error: "No live web search results returned across providers.",
+          };
+          console.warn(
+            `[hybrid] Live web search returned 0 results for query "${webSearchIntent.searchQuery}"`
+          );
+        }
+      } catch (wsErr) {
+        const reason = wsErr instanceof Error ? wsErr.message : String(wsErr);
+        webSearchStatusInfo = {
+          status: "failed",
+          query: webSearchIntent.searchQuery,
+          resultCount: 0,
+          error: reason,
+        };
+        console.warn(
+          `[hybrid] Live web search failed for query "${webSearchIntent.searchQuery}": ${reason}`
+        );
+      }
+    }
+
     const shouldPreRouteImage =
       !options.mediaResolver &&
       imageIntent.isImageIntent &&
@@ -726,7 +918,10 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
 
     let preRouteErrorMessage: string | null = null;
 
-    // Start tiered media tool routing (or direct Tier 2 image generation on explicit image intent)
+    const shouldRunMediaRouter =
+      Boolean(options.mediaResolver) || shouldAttemptMediaRouting(query, workspaceId);
+
+    // Start tiered media tool routing (only when explicit image intent, media hint, local asset match, or test mock)
     const mediaPromise: Promise<MediaAttachment[]> = shouldPreRouteImage
       ? generateImage({
           prompt: imageIntent.prompt,
@@ -748,12 +943,14 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
             });
             return [];
           })
-      : resolveMedia({
+      : shouldRunMediaRouter
+      ? resolveMedia({
           query,
           workspaceId,
           signal: abortController.signal,
           onStatus: emitMediaStatus,
-        }).catch(() => []);
+        }).catch(() => [])
+      : Promise.resolve([]);
 
     const handleExplicitImageTurnText = async (opts: {
       onChunk: (token: string) => void;
@@ -779,6 +976,68 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
         "Image generation requires a configured GEMINI_API_KEY on the server so Austech AI can route your request from the local model to Gemini image generation.";
       opts.onChunk(notice);
       return { text: notice, media: [] };
+    };
+
+    const emitWebSources = (result: WebSearchResult) => {
+      const incoming = result.sources ?? [];
+      if (incoming.length > 0) {
+        const seen = new Set(webSources.map((s) => s.url));
+        const newSources = incoming.filter((s) => !seen.has(s.url));
+        webSources = [...webSources, ...newSources];
+        webSearchStatusInfo = {
+          status: "success",
+          query: result.query,
+          provider: result.provider,
+          resultCount: webSources.length,
+        };
+      } else if (!webSearchStatusInfo) {
+        webSearchStatusInfo = {
+          status: "failed",
+          query: result.query,
+          provider: result.provider,
+          resultCount: 0,
+          error: "No live web search results returned.",
+        };
+      }
+
+      if (body.stream === false || !sseStreamOpen || abortController.signal.aborted || res.writableEnded) {
+        return;
+      }
+      if (webSources.length > 0) {
+        res.write(
+          `event: sources\ndata: ${JSON.stringify({
+            provider: webSearchStatusInfo?.provider,
+            query: webSearchStatusInfo?.query,
+            sources: webSources,
+          })}\n\n`
+        );
+      }
+      res.write(
+        `event: context\ndata: ${JSON.stringify({
+          memories: [],
+          citations: toWebChatCitations(webSources),
+          webSearch: webSearchStatusInfo,
+        })}\n\n`
+      );
+    };
+
+    const emitWebSearchError = (info: { query: string; error: string }) => {
+      webSearchStatusInfo = {
+        status: "failed",
+        query: info.query,
+        resultCount: webSources.length,
+        error: info.error,
+      };
+      if (body.stream === false || !sseStreamOpen || abortController.signal.aborted || res.writableEnded) {
+        return;
+      }
+      res.write(
+        `event: context\ndata: ${JSON.stringify({
+          memories: [],
+          citations: toWebChatCitations(webSources),
+          webSearch: webSearchStatusInfo,
+        })}\n\n`
+      );
     };
 
     if (body.stream === false) {
@@ -810,6 +1069,8 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
               model: body.model,
               workspaceId,
               signal: abortController.signal,
+              webSearchRunner: runWebSearch,
+              onWebSources: emitWebSources,
               onChunk: (token) => {
                 fullText += token;
               },
@@ -831,6 +1092,8 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
               model: body.model,
               workspaceId,
               signal: abortController.signal,
+              webSearchRunner: runWebSearch,
+              onWebSources: emitWebSources,
               onChunk: (token) => {
                 fullText += token;
               },
@@ -852,6 +1115,8 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
                 model: body.fallbackModel,
                 workspaceId,
                 signal: abortController.signal,
+                webSearchRunner: runWebSearch,
+                onWebSources: emitWebSources,
                 onChunk: (token) => {
                   fullText += token;
                 },
@@ -870,6 +1135,8 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
                 history,
                 systemInstruction,
                 signal: abortController.signal,
+                webSearchRunner: runWebSearch,
+                onWebSources: emitWebSources,
                 onChunk: (token) => {
                   fullText += token;
                 },
@@ -879,13 +1146,125 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
               throw bpErr;
             }
           }
+        } else if (targetIsCloudOpenRouter) {
+          const orCfg = getOpenRouterConfig();
+          if (options.openRouterRunner || orCfg.configured) {
+            try {
+              const orRes = await runOpenRouter({
+                query,
+                history,
+                systemInstruction,
+                model: body.model,
+                workspaceId,
+                signal: abortController.signal,
+                webSearchRunner: runWebSearch,
+                onWebSources: emitWebSources,
+                onWebSearchError: emitWebSearchError,
+                onChunk: (token) => {
+                  fullText += token;
+                },
+                onReasoning: () => {},
+                onMediaStatus: emitMediaStatus,
+              });
+              reasoningContent = orRes.reasoningContent;
+              providerMedia = orRes.media;
+              usedModel = orRes.model;
+              usedProvider = "openrouter";
+            } catch (orErr) {
+              if (allowFallback && fallbackTargetsOllama) {
+                fallbackUsed = true;
+                fullText = "";
+                const ollamaFb = await runOllama({
+                  query,
+                  history,
+                  systemInstruction,
+                  model: body.fallbackModel,
+                  workspaceId,
+                  signal: abortController.signal,
+                  webSearchRunner: runWebSearch,
+                  onWebSources: emitWebSources,
+                  onChunk: (token) => {
+                    fullText += token;
+                  },
+                  onReasoning: () => {},
+                });
+                reasoningContent = ollamaFb.reasoningContent;
+                providerMedia = ollamaFb.media;
+                usedModel = ollamaFb.model;
+                usedProvider = "ollama";
+                isLocal = true;
+              } else if (allowFallback && (options.streamHybridRunner || isGeminiConfigured())) {
+                fallbackUsed = true;
+                fullText = "";
+                await runStreamHybrid({
+                  query,
+                  history,
+                  systemInstruction,
+                  model: GEMINI_HYBRID_MODEL,
+                  signal: abortController.signal,
+                  webSearchRunner: runWebSearch,
+                  onWebSources: emitWebSources,
+                  onWebSearchError: emitWebSearchError,
+                  onChunk: (token) => {
+                    fullText += token;
+                  },
+                });
+                usedModel = GEMINI_HYBRID_MODEL;
+                usedProvider = "google";
+              } else {
+                throw orErr;
+              }
+            }
+          } else if (allowFallback && fallbackTargetsOllama) {
+            fallbackUsed = true;
+            const ollamaFb = await runOllama({
+              query,
+              history,
+              systemInstruction,
+              model: body.fallbackModel,
+              workspaceId,
+              signal: abortController.signal,
+              webSearchRunner: runWebSearch,
+              onWebSources: emitWebSources,
+              onChunk: (token) => {
+                fullText += token;
+              },
+              onReasoning: () => {},
+            });
+            reasoningContent = ollamaFb.reasoningContent;
+            providerMedia = ollamaFb.media;
+            usedModel = ollamaFb.model;
+            usedProvider = "ollama";
+            isLocal = true;
+          } else {
+            fallbackUsed = true;
+            await runStreamHybrid({
+              query,
+              history,
+              systemInstruction,
+              model: GEMINI_HYBRID_MODEL,
+              signal: abortController.signal,
+              webSearchRunner: runWebSearch,
+              onWebSources: emitWebSources,
+              onWebSearchError: emitWebSearchError,
+              onChunk: (token) => {
+                fullText += token;
+              },
+            });
+            usedModel = GEMINI_HYBRID_MODEL;
+            usedProvider = "google";
+          }
         } else {
           try {
             await runStreamHybrid({
               query,
               history,
               systemInstruction,
+              model: body.model,
               signal: abortController.signal,
+              webSearchRunner: runWebSearch,
+              onWebSources: emitWebSources,
+              onWebSearchError: emitWebSearchError,
               onChunk: (token) => {
                 fullText += token;
               },
@@ -901,6 +1280,8 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
                 model: body.fallbackModel,
                 workspaceId,
                 signal: abortController.signal,
+                webSearchRunner: runWebSearch,
+                onWebSources: emitWebSources,
                 onChunk: (token) => {
                   fullText += token;
                 },
@@ -929,6 +1310,8 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
           is_local: isLocal,
           fallback_used: fallbackUsed,
           retrievals,
+          sources: webSources,
+          webSearch: webSearchStatusInfo,
           media: mergedMedia,
           media_status: mediaStatusEvents,
         });
@@ -944,6 +1327,16 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
           return;
         }
         if (err instanceof BigPickleProviderError) {
+          res.status(err.status).json({
+            error: {
+              code: err.code,
+              title: err.title,
+              message: err.message,
+            },
+          });
+          return;
+        }
+        if (err instanceof OpenRouterProviderError) {
           res.status(err.status).json({
             error: {
               code: err.code,
@@ -970,8 +1363,9 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
     res.setHeader("Cache-Control", "no-cache, no-transform");
     res.setHeader("Connection", "keep-alive");
 
+    const webCitations = toWebChatCitations(webSources);
     const chatContext =
-      workspace || retrievals.length > 0
+      workspace || retrievals.length > 0 || webCitations.length > 0 || webSearchStatusInfo
         ? {
             memories: workspace
               ? [
@@ -982,20 +1376,34 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
                   },
                 ]
               : [],
-            citations: retrievals.map((r, idx) => ({
-              id: r.chunk.id || `mcp-cit-${idx}`,
-              document_id: r.chunk.fileName,
-              file_name: r.chunk.fileName,
-              page_number: r.chunk.chunkIndex,
-              snippet: r.chunk.text,
-              score: r.similarity,
-              similarity: r.similarity,
-            })),
+            citations: [
+              ...retrievals.map((r, idx) => ({
+                id: r.chunk.id || `mcp-cit-${idx}`,
+                document_id: r.chunk.fileName,
+                file_name: r.chunk.fileName,
+                page_number: r.chunk.chunkIndex,
+                snippet: r.chunk.text,
+                score: r.similarity,
+                similarity: r.similarity,
+                source_type: "document" as const,
+              })),
+              ...webCitations,
+            ],
+            ...(webSearchStatusInfo ? { webSearch: webSearchStatusInfo } : {}),
           }
         : null;
 
     if (chatContext) {
       res.write(`event: context\ndata: ${JSON.stringify(chatContext)}\n\n`);
+    }
+    if (webSources.length > 0) {
+      res.write(
+        `event: sources\ndata: ${JSON.stringify({
+          provider: webSearchStatusInfo?.provider,
+          query: webSearchStatusInfo?.query,
+          sources: webSources,
+        })}\n\n`
+      );
     }
 
     sseStreamOpen = true;
@@ -1030,6 +1438,8 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
             workspaceId,
             signal: abortController.signal,
             onMediaStatus: emitMediaStatus,
+            webSearchRunner: runWebSearch,
+            onWebSources: emitWebSources,
             onReasoning: (delta) => {
               res.write(`event: reasoning\ndata: ${JSON.stringify({ delta })}\n\n`);
             },
@@ -1053,6 +1463,8 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
             workspaceId,
             signal: abortController.signal,
             onMediaStatus: emitMediaStatus,
+            webSearchRunner: runWebSearch,
+            onWebSources: emitWebSources,
             onReasoning: (delta) => {
               res.write(`event: reasoning\ndata: ${JSON.stringify({ delta })}\n\n`);
             },
@@ -1074,6 +1486,8 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
               model: body.fallbackModel,
               workspaceId,
               signal: abortController.signal,
+              webSearchRunner: runWebSearch,
+              onWebSources: emitWebSources,
               onReasoning: (delta) => {
                 res.write(`event: reasoning\ndata: ${JSON.stringify({ delta })}\n\n`);
               },
@@ -1092,6 +1506,8 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
               history,
               systemInstruction,
               signal: abortController.signal,
+              webSearchRunner: runWebSearch,
+              onWebSources: emitWebSources,
               onChunk: (token) => {
                 res.write(
                   `data: ${JSON.stringify({
@@ -1104,13 +1520,107 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
             throw bpErr;
           }
         }
+      } else if (targetIsCloudOpenRouter) {
+        const orCfg = getOpenRouterConfig();
+        const streamToken = (token: string) => {
+          res.write(
+            `data: ${JSON.stringify({
+              choices: [{ delta: { content: token } }],
+            })}\n\n`
+          );
+        };
+        if (options.openRouterRunner || orCfg.configured) {
+          try {
+            const orRes = await runOpenRouter({
+              query,
+              history,
+              systemInstruction,
+              model: body.model,
+              workspaceId,
+              signal: abortController.signal,
+              onMediaStatus: emitMediaStatus,
+              webSearchRunner: runWebSearch,
+              onWebSources: emitWebSources,
+              onWebSearchError: emitWebSearchError,
+              onReasoning: (delta) => {
+                res.write(`event: reasoning\ndata: ${JSON.stringify({ delta })}\n\n`);
+              },
+              onChunk: streamToken,
+            });
+            providerMedia = orRes.media;
+          } catch (orErr) {
+            if (allowFallback && fallbackTargetsOllama) {
+              const ollamaFb = await runOllama({
+                query,
+                history,
+                systemInstruction,
+                model: body.fallbackModel,
+                workspaceId,
+                signal: abortController.signal,
+                webSearchRunner: runWebSearch,
+                onWebSources: emitWebSources,
+                onReasoning: (delta) => {
+                  res.write(`event: reasoning\ndata: ${JSON.stringify({ delta })}\n\n`);
+                },
+                onChunk: streamToken,
+              });
+              providerMedia = ollamaFb.media;
+            } else if (allowFallback && (options.streamHybridRunner || isGeminiConfigured())) {
+              await runStreamHybrid({
+                query,
+                history,
+                systemInstruction,
+                model: GEMINI_HYBRID_MODEL,
+                signal: abortController.signal,
+                webSearchRunner: runWebSearch,
+                onWebSources: emitWebSources,
+                onWebSearchError: emitWebSearchError,
+                onChunk: streamToken,
+              });
+            } else {
+              throw orErr;
+            }
+          }
+        } else if (allowFallback && fallbackTargetsOllama) {
+          const ollamaFb = await runOllama({
+            query,
+            history,
+            systemInstruction,
+            model: body.fallbackModel,
+            workspaceId,
+            signal: abortController.signal,
+            webSearchRunner: runWebSearch,
+            onWebSources: emitWebSources,
+            onReasoning: (delta) => {
+              res.write(`event: reasoning\ndata: ${JSON.stringify({ delta })}\n\n`);
+            },
+            onChunk: streamToken,
+          });
+          providerMedia = ollamaFb.media;
+        } else {
+          await runStreamHybrid({
+            query,
+            history,
+            systemInstruction,
+            model: GEMINI_HYBRID_MODEL,
+            signal: abortController.signal,
+            webSearchRunner: runWebSearch,
+            onWebSources: emitWebSources,
+            onWebSearchError: emitWebSearchError,
+            onChunk: streamToken,
+          });
+        }
       } else {
         try {
           await runStreamHybrid({
             query,
             history,
             systemInstruction,
+            model: body.model,
             signal: abortController.signal,
+            webSearchRunner: runWebSearch,
+            onWebSources: emitWebSources,
+            onWebSearchError: emitWebSearchError,
             onChunk: (token) => {
               res.write(
                 `data: ${JSON.stringify({
@@ -1128,6 +1638,8 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
               model: body.fallbackModel,
               workspaceId,
               signal: abortController.signal,
+              webSearchRunner: runWebSearch,
+              onWebSources: emitWebSources,
               onReasoning: (delta) => {
                 res.write(`event: reasoning\ndata: ${JSON.stringify({ delta })}\n\n`);
               },
@@ -1159,6 +1671,8 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
           ? { code: err.code, title: err.title, message: err.message }
           : err instanceof BigPickleProviderError
           ? { code: err.code, title: err.title, message: err.message }
+          : err instanceof OpenRouterProviderError
+          ? { code: err.code, title: err.title, message: err.message }
           : classifyGeminiError(err);
       res.write(
         `data: ${JSON.stringify({
@@ -1171,11 +1685,17 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
       );
       res.end();
     }
-  });
+  };
 
-  if (attachVite && !isProduction) {
+  app.post("/api/gemini/hybrid", handleHybridChatRequest);
+  app.post("/api/chat", handleHybridChatRequest);
+
+  if (attachVite && !isProduction && !process.env.VERCEL) {
     // Development mode: Mount Vite dev server middleware
-    const { createServer: createViteServer } = await import("vite");
+    const viteModule = "vite";
+    const { createServer: createViteServer } = (await import(
+      /* @vite-ignore */ viteModule
+    )) as typeof import("vite");
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
@@ -1203,12 +1723,16 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
         })
       );
 
-      // SPA fallback to index.html for React Router client-side routing
-      app.get("*", (_req: Request, res: Response) => {
+      // SPA fallback to index.html for React Router client-side routing (Express 5 compatible)
+      app.use((req: Request, res: Response, next) => {
+        if (req.method !== "GET" && req.method !== "HEAD") {
+          next();
+          return;
+        }
         res.sendFile(path.resolve(distPath, "index.html"));
       });
     } else {
-      app.get("*", (_req: Request, res: Response) => {
+      app.use((_req: Request, res: Response) => {
         res.status(503).send("Application dist bundle not found. Please run 'npm run build' first.");
       });
     }

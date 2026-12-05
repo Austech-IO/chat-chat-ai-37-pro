@@ -77,6 +77,14 @@ const OPTIONAL_VARS = [
     key: "VITE_SUPABASE_PROJECT_ID",
     description: "Supabase Project ID",
   },
+  {
+    key: "WEB_SEARCH_WORKER_URL",
+    description: "Cloudflare Worker Live Web Search & Reader URL",
+  },
+  {
+    key: "WEB_SEARCH_WORKER_API_KEY",
+    description: "Cloudflare Worker Bearer API Key",
+  },
 ];
 
 const isStrict = process.argv.includes("--strict") || process.env.STRICT_ENV === "true";
